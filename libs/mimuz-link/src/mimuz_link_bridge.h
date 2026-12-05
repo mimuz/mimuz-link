@@ -24,6 +24,8 @@
  - 2026/11/23 : Tell the PC by itself (SysEx port reply) when a port's client connects, leaves or tells its label
  - 2026/11/24 : Chip temperature (internal sensor) in info and the statistics
  - 2026/11/30 : Idle sleep: approve a client's request and drop what is addressed to it while it sleeps (PKT_POWER)
+ - 2026/12/06 : Tell the PC when a client that still holds its port connects again (it restarted, or searched for the
+                bridge): the port shows "not identified yet" until the client tells its label again
 
 */
 // mimuz-link: communication part of the bridge (XIAO ESP32-S3)
@@ -613,11 +615,22 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
       evlog("connect rejected (not registered) " MACSTR_, MAC2STR_(src));
       return;
     }
+    bool again = portFind(src) >= 0;  // it still holds its port: it restarted (or searched for the bridge) in the meantime
     int i = portAssign(src, (uint8_t)p.aux);
     if (i < 0) {
       reply(src, PKT_REJECT, ENM_REJECT_FULL);
       evlog("connect rejected (no free port) " MACSTR_, MAC2STR_(src));
       return;
+    }
+    if (again) {
+      // A new connection of the same client. Without telling, the PC would go on from what it last set on the client,
+      // which a restart has lost. The port shows "not identified yet" (state 1), and "identified" again when the client
+      // tells its label, which it does after every connect: the PC sees the client leave and come back.
+      ports[i].labelKnown = false;
+      ports[i].labelReqMs = millis();
+      ports[i].labelReqN = 0;
+      evlog("port %d <- " MACSTR_ " (connected again)", i + 1, MAC2STR_(src));
+      sxNotifyPort(i);
     }
     ports[i].lastRxMs = millis();
     // If the C6 restarted and reconnected, sequence numbers start from 0 on both sides
