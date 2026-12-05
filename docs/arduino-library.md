@@ -20,6 +20,7 @@ switches and encoders, LEDs, sound, and what the MIDI messages mean.
   - [Sending MIDI](#sending-midi)
   - [Receiving MIDI](#receiving-midi)
   - [Settings](#settings)
+  - [Application area](#application-area)
   - [State](#state)
   - [Config commands from the sketch](#config-commands-from-the-sketch)
   - [Diagnostics](#diagnostics)
@@ -138,12 +139,73 @@ listens to any channel.
 | `setRxChannels(uint16_t mask, uint8_t flags = 0)` | MIDI channels to receive from the **other clients** (bit 0 = channel 1 … bit 15 = channel 16; `0xFFFF` = all, `0` = none). Told to the bridge. `flags = ENM_SUB_SELF` also returns its own messages (for tests). Not saved by itself; the config command `set rx_channels` saves it. Default 0. |
 | `setNoteOnMaxAgeMs(uint16_t ms)` | Age after which a waiting Note On is dropped (0 = never; default 80). |
 | `setRate(uint8_t idx)` | Radio PHY rate: 0 = 1M, 1 = 6M (default), 2 = 24M, 3 = MCS4. Also told to the bridge. |
+| `setIdleSleep(uint32_t ms)` | Idle sleep, for clients that mostly send (a client that waits for MIDI must not use it): the radio stops listening after `ms` without sending (0 = never, the default; otherwise at least 1000), to save power. Sending wakes it at once. While it sleeps, the bridge drops everything addressed to it (MIDI from the PC and other clients, config commands). It takes effect once the bridge has approved it (ESP-NOW only). |
+| `allowHostAwake(uint32_t maxMs)` | Host awake: lets an application keep this client awake for up to `maxMs` at a time (0 = not allowed, the default; at most 3600000) with the config command `awake <ms>`, which it renews while the device is in use. The sketch keeps the say over its battery; only the application knows when the device is used. Shown as `awake_max_ms` by `info`. 0 ends a hold in force. |
 | `restart(BootRequest r)` | Restarts the device. `BOOT_AUTO`: choose the transport as usual; `BOOT_BLE`: stay on BLE-MIDI; `BOOT_REPAIR`: erase the registration and pair again. |
 
 Settings changed with the config commands (`set …`) are saved in non-volatile memory and loaded by `begin()`. The
 functions above change the value in use only (except `restart`).
 
 The label is set only with the config command `set label` (from the PC), not from the sketch.
+
+### Application area
+
+1024 bytes (`MIMUZ_LINK_APP_SIZE`) of non-volatile memory for the sketch's own data, such as the settings of the
+device. The library keeps the bytes and does not look at them. The PC reads and writes the same area with the
+[`app` config command](config-commands.md#application-area) and the [web driver](js-driver.md#application-area), so a
+web page can set up the device and the sketch finds the result here.
+
+```cpp
+size_t appSize();                                             // 1024
+bool appRead(size_t offset, void *buf, size_t len);
+bool appWrite(size_t offset, const void *data, size_t len);
+void appClear();
+bool appFlush();
+bool appUnsavedChanges();
+typedef void (*AppWriteHandler)(size_t offset, size_t len);
+void onAppWrite(AppWriteHandler h);
+```
+
+| Function | Description |
+|---|---|
+| `appRead(offset, buf, len)` | Copies `len` bytes at `offset` from the cache into `buf`. Returns `false`, copying nothing, when the range is outside the area. Fast, and callable from any task. |
+| `appWrite(offset, data, len)` | Writes `len` bytes at `offset` into the cache. **Not saved until `appFlush()`.** Returns `false`, writing nothing, when the range is outside the area. Fast, and callable from any task. |
+| `appClear()` | The whole cache back to zeros. Not saved until `appFlush()`. |
+| `appFlush()` | Saves the cache to the flash. Returns `false` if the flash could not be written (the changes stay in the cache; the next flush tries again). Callable from any task, but it takes several ms per block written; not for a scan task. |
+| `appUnsavedChanges()` | `true` while the cache holds changes that are not saved yet. |
+| `onAppWrite(h)` | `h(offset, len)` is called after the PC has changed the cache with `app write` (the bytes written) or `app clear` (the whole area), in the task that runs the config commands (`loop()`, or where `serialInput()` is called). The data is not saved yet at that time; the PC saves it with `app flush`. The sketch's own `appWrite()` does not call it. |
+
+The area is a 1024-byte cache in memory, loaded from the flash at the start. Reading and writing use the cache only,
+so several values can be changed one after another without wearing the flash; one `appFlush()` at the end saves them.
+A flush writes only the 64-byte blocks that changed, and of those only the ones that differ from what the flash holds
+(a flush with nothing changed does nothing). **Changes that are not flushed are lost at a restart**, including
+`restart()` and the config commands `restart` and `unpair`: flush first if they are to be kept.
+
+- An area never written reads as zeros. Keep a version or magic number in the first bytes to tell "never written" and
+  older layouts apart.
+- The area can be used before `begin()` (the first call opens the non-volatile memory), for settings needed early.
+- Flash wears with every flush that has something to save: flush when the user is done changing settings, not on
+  every turn of a knob.
+- The PC writes at most 64 bytes per command, so a larger structure arrives in pieces (`onAppWrite` is called for
+  each). Check what was read before using it.
+- The config commands `reset` and `unpair` do not clear the area.
+
+```cpp
+struct MySettings { uint8_t version; uint8_t ccNumber[4]; };
+static MySettings settings;
+
+static void loadSettings() {
+  mlink::appRead(0, &settings, sizeof(settings));
+  if (settings.version != 1) settings = { 1, { 20, 21, 22, 23 } };   // never written: defaults
+}
+
+void setup() {
+  mlink::Config cfg;
+  mlink::onAppWrite([](size_t, size_t) { loadSettings(); });   // the PC changed it
+  mlink::begin(cfg);
+  loadSettings();
+}
+```
 
 ### State
 
@@ -157,6 +219,8 @@ The label is set only with the config command `set label` (from the PC), not fro
 | `uint8_t rate()` | PHY rate index. |
 | `uint16_t rxChannels()`, `uint8_t rxFlags()` | As set with `setRxChannels`. |
 | `uint16_t noteOnMaxAge()` | As set with `setNoteOnMaxAgeMs`. |
+| `uint32_t idleSleepMs()`, `bool idleSleepApproved()`, `bool radioListening()` | As set with `setIdleSleep`; whether it sleeps when idle now (approved by the bridge, and no host awake hold); whether the radio listens now. |
+| `uint32_t hostAwakeMax()`, `uint32_t hostAwakeLeft()` | As set with `allowHostAwake`; ms left of the host awake hold in force (0 = none). |
 | `uint16_t bleIntervalUnits()`, `uint16_t bleMtuSize()`, `uint32_t bleRetryCount()`, `uint32_t bleDropCount()` | BLE connection interval (1.25 ms units), MTU, retries and drops. |
 
 ### Config commands from the sketch

@@ -13,6 +13,12 @@
  - 2026/11/22 : The BLE-MIDI send task takes its priority from Config::txTaskPriority like the ESP-NOW one (was fixed at 9)
  - 2026/11/22 : Client label saved on the client and told to the bridge (get/set label)
  - 2026/11/23 : Client model (Config::model) told to the bridge with the label; shown by info and get model
+ - 2026/11/25 : Create the receive queue before connecting (MIDI arriving while begin() was running stopped the client)
+ - 2026/11/27 : Application area: 1 KB of non-volatile memory for the sketch's own data (appRead / appWrite / appFlush, "app" command)
+ - 2026/11/27 : A config command puts off the restart of a client waiting on BLE (it is being set up over the serial port)
+ - 2026/11/30 : Idle sleep: stop listening after a time without sending, when the sketch asks for it (setIdleSleep)
+ - 2026/12/05 : Host awake: an application may keep the client awake for a while, when the sketch allows it
+                (allowHostAwake, the "awake" config command, awake_max_ms in info)
 
 */
 // mimuz-link: communication layer for the client side (XIAO ESP32-C6, etc.)
@@ -24,6 +30,7 @@
 //   - BLE-MIDI when the bridge cannot be reached
 //   - Choosing the transport (automatic at boot: ESP-NOW if the bridge is reachable, otherwise BLE)
 //   - Radio diagnostics (round-trip time measurement, statistics)
+//   - The application area: non-volatile memory for the sketch's own data, also read and written from the PC
 // What it does not handle (the application, i.e. the per-device sketch):
 //   - Reading switches and encoders, LEDs, sound generation, interpreting MIDI messages, test messages
 //
@@ -33,6 +40,8 @@
 //   mlink::begin(cfg);                    // once in setup()
 //   mlink::sendMidi(status, d1, d2);      // callable from any task
 //   mlink::loop();                        // call from loop() (keeps the link alive, etc.)
+//   mlink::appRead(0, &mySettings, sizeof(mySettings));   // the sketch's own saved data (see "Application area");
+//   mlink::appWrite(...); mlink::appFlush();              // changes are saved by appFlush()
 //
 // Header-only library. Include it from only one file of the sketch.
 #pragma once
@@ -83,6 +92,15 @@ static MidiHandler midiHandler = nullptr;
 static MidiFastHandler midiFastHandler = nullptr;
 static inline void onMidi(MidiHandler h) { midiHandler = h; }
 static inline void onMidiFast(MidiFastHandler h) { midiFastHandler = h; }
+
+// Application area: non-volatile memory for the sketch's own data (see "Application area" below)
+#define MIMUZ_LINK_APP_SIZE 1024
+// Called after the PC has changed the application area with a config command ("app write": the bytes written,
+// "app clear": the whole area; both before they are saved by "app flush"), in the task that runs the config commands
+// (loop(), or the caller of serialInput())
+typedef void (*AppWriteHandler)(size_t offset, size_t len);
+static AppWriteHandler appWriteHandler = nullptr;
+static inline void onAppWrite(AppWriteHandler h) { appWriteHandler = h; }
 
 // ================= Internal from here on =================
 #define BLE_MIDI_SVC "03B80E5A-EDE8-4B33-A751-6CE34EC4C700"
@@ -188,6 +206,63 @@ static void onRecv(const esp_now_recv_info_t *info, const uint8_t *d, int n);
 static uint8_t stallChannel();
 // Radio retry limit (see enm_retry_set). 0 = the library's value (32). Applied whenever ESP-NOW starts or restarts
 static uint8_t retryLimit = 0;
+// ---- Idle sleep (see "Idle sleep" in mimuz_link_proto.h) ----
+// The radio stops listening when the ESP-NOW wake window is 0 and listens when it is the maximum. Sending works either
+// way; from the closed window it takes about 0.3 ms longer. Opening the window takes about 0.8 ms, so it is done after
+// a send, never before it.
+static volatile uint32_t sleepReqMs = 0;      // idle time in force, told to the bridge (0 = never sleep)
+static volatile uint32_t sleepSketchMs = 0;   // idle time the sketch asked for (setIdleSleep); 0 while a host awake hold is in force
+// Host awake (see "Host awake" below): an application keeps the client awake for a while by the "awake" config command
+static const uint32_t AWAKE_LIMIT_MS = 3600000;  // the longest hold a sketch can allow
+static volatile uint32_t awakeMaxMs = 0;      // the longest hold the sketch allows (0 = not allowed, the default)
+static volatile uint32_t awakeHoldMs = 0;     // the hold in force (0 = none)
+static volatile uint32_t awakeFromMs = 0;     // when it was given
+static volatile uint32_t sleepGrantedMs = 0;  // idle time the bridge approved on this connection (0 = not approved)
+static volatile bool powerDirty = false;      // the bridge needs to be told sleepReqMs
+static uint32_t powerSentMs = 0;
+static uint8_t powerTries = 0;
+static volatile uint32_t lastActMs = 0;       // time of the last activity
+static volatile bool radioAwake = true;       // the wake window is open
+static volatile uint32_t radioSleeps = 0;
+static SemaphoreHandle_t radioMux = nullptr;
+// Open the wake window if it is closed, and count this moment as activity. Callable from any task
+static void radioWake() {
+  lastActMs = millis();
+  if (!sleepGrantedMs && radioAwake) return;
+  if (radioMux) xSemaphoreTake(radioMux, portMAX_DELAY);
+  if (!radioAwake) {
+    esp_now_set_wake_window(65535);
+    radioAwake = true;
+  }
+  if (radioMux) xSemaphoreGive(radioMux);
+}
+// The idle time in force: the sketch's, or none while a host awake hold is in force. Told to the bridge when it changes
+static void sleepApply() {
+  uint32_t ms = awakeHoldMs ? 0 : sleepSketchMs;
+  if (ms == sleepReqMs) return;
+  sleepReqMs = ms;
+  sleepGrantedMs = 0;
+  powerDirty = true;
+}
+// The host awake hold in force, ms left (0 = none)
+static uint32_t awakeLeft() {
+  uint32_t hold = awakeHoldMs, from = awakeFromMs;
+  if (!hold) return 0;
+  uint32_t gone = millis() - from;
+  return gone < hold ? hold - gone : 0;
+}
+// Close the wake window when the approved idle time has passed without activity
+static void radioSleepIfIdle() {
+  uint32_t t = sleepGrantedMs;
+  if (!t || !radioAwake || millis() - lastActMs < t) return;
+  xSemaphoreTake(radioMux, portMAX_DELAY);
+  if (radioAwake && millis() - lastActMs >= t) {
+    esp_now_set_wake_window(0);
+    radioAwake = false;
+    radioSleeps++;
+  }
+  xSemaphoreGive(radioMux);
+}
 // Restart ESP-NOW (and Wi-Fi too if withWifi = true). Restores the link to the bridge (peer registration, rate, channel)
 static void radioRestart(bool withWifi) {
   Serial.println(withWifi ? "radio stalled again: restarting Wi-Fi and ESP-NOW" : "radio stalled: restarting ESP-NOW");
@@ -201,6 +276,9 @@ static void radioRestart(bool withWifi) {
   uint8_t ch = stallChannel();
   if (ch >= 1 && ch <= 13) esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
   esp_now_init();
+  esp_now_set_wake_window(65535);
+  radioAwake = true;
+  lastActMs = millis();
   esp_now_register_send_cb(onSent);
   esp_now_register_recv_cb(onRecv);
   enm_radio_unblock();
@@ -245,6 +323,7 @@ static bool MLINK_HOT c6SendWait(const uint8_t *buf, size_t len) {
       } else {
         txTimeoutStreak = 0;
       }
+      radioWake();  // after the send, so that a message sent from sleep does not wait for the window to open
       return txDone == 1;
     }
     if (e != ESP_ERR_ESPNOW_NO_MEM) { sendErr++; return false; }
@@ -434,6 +513,9 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
     case PKT_LABEL_REQ:  // the bridge asks for the label; sent from loop()
       labelDirty = true;
       break;
+    case PKT_POWER_OK:  // the bridge approved the idle sleep time
+      if ((uint32_t)p.aux * 100 == sleepReqMs) sleepGrantedMs = sleepReqMs;
+      break;
     case PKT_PONG:
       if (p.seq == pingWaitSeq && pingTaskH) xTaskNotify(pingTaskH, t - p.t_us, eSetValueWithOverwrite);
       break;
@@ -488,6 +570,8 @@ static void espnowInit() {
   WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
   if (esp_now_init() != ESP_OK) Serial.println("esp_now_init failed");
+  esp_now_set_wake_window(65535);
+  radioAwake = true;
   esp_now_register_send_cb(onSent);
   esp_now_register_recv_cb(onRecv);
   enm_radio_unblock();
@@ -589,6 +673,8 @@ static int tryConnectOn(uint8_t ch, uint32_t waitMs) {
     bridgeCh = real;
   }
   myPort = (int8_t)hsAux;
+  sleepGrantedMs = 0;  // a new connection: the bridge has not approved idle sleep yet
+  powerDirty = sleepReqMs != 0;
   labelDirty = true;  // a new connection: the bridge does not know the label yet
   rxHaveSeq = false;  // the bridge's sequence numbers start from 0 on every connection
   rxPktCnt = 0;
@@ -602,6 +688,7 @@ static int tryConnectOn(uint8_t ch, uint32_t waitMs) {
 // Connect: announce to the saved bridge. If there is no reply on the saved channel, search all channels
 // Returns 1 = connected, 0 = no reply, negative = rejected
 static int bridgeConnect() {
+  radioWake();  // the replies have to be heard
   if (!paired) {
     esp_now_peer_info_t pi = {};
     memcpy(pi.peer_addr, peerMac, 6);
@@ -674,6 +761,7 @@ static void pingTask(void *) {
       enm_init(p, PKT_PING);
       p.seq = (uint16_t)i;
       xTaskNotifyStateClear(NULL);
+      radioWake();
       pingWaitSeq = p.seq;
       p.t_us = now_us();
       uint32_t rtt;
@@ -885,6 +973,7 @@ static bool MLINK_HOT sendMidi(uint8_t s, uint8_t d1, uint8_t d2, uint16_t aux =
   if (L < 3) d2 = 0;
   if (L < 2) d1 = 0;
   if (mode == MODE_ESPNOW) {
+    lastActMs = millis();
     enm_pkt_t p;
     enm_init(p, PKT_MIDI);
     p.len = L;
@@ -932,6 +1021,35 @@ static inline void setRxChannels(uint16_t mask, uint8_t flags = 0) {
   subDirty = true;
 }
 static inline uint8_t rxFlags() { return rxSubFlags; }
+// Idle sleep: stop listening after ms without sending MIDI, to save power (0 = never, the default; otherwise at least
+// 1000). For clients that mostly send. While asleep the client receives nothing: the bridge drops what is addressed
+// to it. Sending wakes it for another ms. It takes effect once the bridge has approved it (ESP-NOW only)
+static inline void setIdleSleep(uint32_t ms) {
+  if (ms) {
+    if (ms < ENM_SLEEP_MIN_MS) ms = ENM_SLEEP_MIN_MS;
+    if (ms > 6553500u) ms = 6553500u;
+    ms -= ms % 100;
+  }
+  sleepSketchMs = ms;
+  sleepApply();
+}
+static inline uint32_t idleSleepMs() { return sleepSketchMs; }              // idle time asked for (0 = never sleep)
+static inline bool idleSleepApproved() { return sleepReqMs && sleepGrantedMs == sleepReqMs; }   // it sleeps when idle now
+// Host awake: lets an application keep this client awake for up to maxMs at a time (0 = not allowed, the default; at
+// most AWAKE_LIMIT_MS). The application decides when the device is in use (for example while its song plays) and
+// sends the config command "awake <ms>" again before the time is over; the client does not sleep until it is.
+// The sketch keeps the say over its battery: whether it allows it, and for how long. Withdrawing it ends a hold.
+// It changes only idle sleep (setIdleSleep): a client that does not sleep is awake anyway.
+static inline void allowHostAwake(uint32_t maxMs) {
+  awakeMaxMs = maxMs > AWAKE_LIMIT_MS ? AWAKE_LIMIT_MS : maxMs;
+  if (!awakeMaxMs && awakeHoldMs) {
+    awakeHoldMs = 0;
+    sleepApply();
+  }
+}
+static inline uint32_t hostAwakeMax() { return awakeMaxMs; }   // as allowed (0 = not allowed)
+static inline uint32_t hostAwakeLeft() { return awakeLeft(); } // ms left of the hold in force (0 = none)
+static inline bool radioListening() { return radioAwake; }                  // false while asleep
 // time [ms] before a stale Note On is discarded (0 = never)
 static inline void setNoteOnMaxAgeMs(uint16_t ms) { noteOnMaxAgeMs = ms; }
 static inline uint16_t noteOnMaxAge() { return noteOnMaxAgeMs; }
@@ -981,6 +1099,9 @@ static void printStats(Print &o) {
   o.printf("radio stall: espnowRestarts=%lu wifiRestarts=%lu | duplicate packets dropped=%lu\n", (unsigned long)stallRestarts, (unsigned long)wifiRestarts, (unsigned long)rxPktDup);
   o.printf("NoteOn max age=%ums expired=%lu | receive channels: mask=0x%04X flags=%u\n", noteOnMaxAgeMs, (unsigned long)noteOnExpired,
            rxChMask, rxSubFlags);
+  o.printf("idle sleep: asked=%lums in_force=%lums approved=%lums listening=%d sleeps=%lu | host awake: max=%lums left=%lums\n",
+           (unsigned long)sleepSketchMs, (unsigned long)sleepReqMs, (unsigned long)sleepGrantedMs, (int)radioAwake, (unsigned long)radioSleeps,
+           (unsigned long)awakeMaxMs, (unsigned long)awakeLeft());
   if (mode == MODE_ESPNOW) hSendAck.print(o, "send API->MAC ACK");
 }
 
@@ -1016,15 +1137,164 @@ static void resetSettings() {
   setRate(rateIdx);
 }
 
+// ---- Application area ----
+// MIMUZ_LINK_APP_SIZE bytes for the sketch's own data (settings of the device, such as what its knobs send). The
+// library does not look at the contents. The sketch reads and writes it with appRead() / appWrite(); the PC does the
+// same with the "app" config command (the web driver: appRead() / appWrite()).
+//   - The area is a cache in memory, loaded from the flash at the start. Reading and writing use the cache only:
+//     they are fast, callable from any task, and never touch the flash.
+//   - appFlush() ("app flush") saves the cache: change as many values as needed, then flush once. What is not flushed
+//     is lost at a restart. The area is kept in the flash as blocks of ENM_APP_BLOCK bytes, and a flush writes only
+//     the blocks that differ from what the flash holds.
+//   - An area never written reads as zeros. "reset" and "unpair" do not touch it.
+#define ENM_APP_BLOCK 64      // bytes saved under one key
+#define ENM_APP_CMD_MAX 64    // bytes in one "app read" / "app write" (as hex they fit a command line and its reply)
+#define ENM_APP_BLOCKS (MIMUZ_LINK_APP_SIZE / ENM_APP_BLOCK)
+static uint8_t appBuf[MIMUZ_LINK_APP_SIZE];                 // the cache
+static portMUX_TYPE appMux = portMUX_INITIALIZER_UNLOCKED;  // guards appBuf and appUnsaved (held only for a copy)
+static SemaphoreHandle_t appSaveLock;                      // one flush at a time (held while the flash is written)
+static volatile uint32_t appUnsaved = 0;                    // blocks changed in the cache since they were last saved
+static bool storeReady = false;
+static inline void appKey(char key[8], unsigned block) { snprintf(key, 8, "app%u", block); }
+// A block as the flash holds it (zeros when it was never saved)
+static void appLoadBlock(unsigned block, uint8_t *p) {
+  char key[8];
+  appKey(key, block);
+  if (!prefs.isKey(key) || prefs.getBytes(key, p, ENM_APP_BLOCK) != ENM_APP_BLOCK) memset(p, 0, ENM_APP_BLOCK);
+}
+
+// Opens the non-volatile memory and loads the application area. Done by begin(), or by the first appRead() /
+// appWrite() when the sketch needs its data before begin()
+static void storeOpen() {
+  if (storeReady) return;
+  prefs.begin("enm", false);
+  appSaveLock = xSemaphoreCreateMutex();
+  for (unsigned b = 0; b < ENM_APP_BLOCKS; b++) appLoadBlock(b, appBuf + b * ENM_APP_BLOCK);
+  storeReady = true;
+}
+static inline bool appRangeOk(size_t offset, size_t len) { return offset <= MIMUZ_LINK_APP_SIZE && len <= MIMUZ_LINK_APP_SIZE - offset; }
+
+static inline size_t appSize() { return MIMUZ_LINK_APP_SIZE; }
+// Copies len bytes at offset into buf. Returns false (nothing copied) if the range is outside the area
+static bool appRead(size_t offset, void *buf, size_t len) {
+  storeOpen();
+  if (!appRangeOk(offset, len)) return false;
+  portENTER_CRITICAL(&appMux);
+  memcpy(buf, appBuf + offset, len);
+  portEXIT_CRITICAL(&appMux);
+  return true;
+}
+// Writes len bytes at offset into the cache (not saved until appFlush()). Returns false (nothing written) if the
+// range is outside the area
+static bool appWrite(size_t offset, const void *data, size_t len) {
+  storeOpen();
+  if (!appRangeOk(offset, len)) return false;
+  if (!len) return true;
+  const uint8_t *src = (const uint8_t *)data;
+  portENTER_CRITICAL(&appMux);
+  for (size_t b = offset / ENM_APP_BLOCK; b <= (offset + len - 1) / ENM_APP_BLOCK; b++) {
+    size_t from = max(offset, b * ENM_APP_BLOCK), to = min(offset + len, (b + 1) * ENM_APP_BLOCK);
+    if (!memcmp(appBuf + from, src + (from - offset), to - from)) continue;
+    memcpy(appBuf + from, src + (from - offset), to - from);
+    appUnsaved = appUnsaved | (1u << b);
+  }
+  portEXIT_CRITICAL(&appMux);
+  return true;
+}
+// The whole cache back to zeros (not saved until appFlush())
+static void appClear() {
+  storeOpen();
+  portENTER_CRITICAL(&appMux);
+  memset(appBuf, 0, sizeof(appBuf));
+  appUnsaved = (uint32_t)((1ull << ENM_APP_BLOCKS) - 1);
+  portEXIT_CRITICAL(&appMux);
+}
+// Whether the cache holds changes that appFlush() has not saved yet
+static inline bool appUnsavedChanges() { return appUnsaved != 0; }
+// Saves the cache to the flash: only the changed blocks, and of those only the ones that differ from what the flash
+// holds. Takes milliseconds per block written. Returns false if the flash could not be written (those blocks stay
+// marked as changed, so the next flush tries them again)
+static bool appFlush() {
+  storeOpen();
+  bool ok = true;
+  xSemaphoreTake(appSaveLock, portMAX_DELAY);
+  for (unsigned b = 0; b < ENM_APP_BLOCKS; b++) {
+    uint8_t now[ENM_APP_BLOCK], saved[ENM_APP_BLOCK];
+    portENTER_CRITICAL(&appMux);
+    bool changed = appUnsaved & (1u << b);
+    appUnsaved = appUnsaved & ~(1u << b);  // a write that arrives during the save marks the block again
+    memcpy(now, appBuf + b * ENM_APP_BLOCK, ENM_APP_BLOCK);
+    portEXIT_CRITICAL(&appMux);
+    if (!changed) continue;
+    appLoadBlock(b, saved);
+    if (!memcmp(now, saved, ENM_APP_BLOCK)) continue;  // changed and changed back
+    char key[8];
+    appKey(key, b);
+    bool zero = true;
+    for (unsigned i = 0; i < ENM_APP_BLOCK && zero; i++) zero = now[i] == 0;
+    // a block of zeros is saved by erasing its key (a missing block reads as zeros)
+    if (zero ? prefs.remove(key) : prefs.putBytes(key, now, ENM_APP_BLOCK) == ENM_APP_BLOCK) continue;
+    ok = false;
+    portENTER_CRITICAL(&appMux);
+    appUnsaved = appUnsaved | (1u << b);
+    portEXIT_CRITICAL(&appMux);
+  }
+  xSemaphoreGive(appSaveLock);
+  return ok;
+}
+
+// "app" config command: the application area from the PC, at most ENM_APP_CMD_MAX bytes per command (as hex)
+static inline int appHexDigit(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  return -1;
+}
+static void cmdApp(const Cmd &c, Print &o) {
+  uint32_t off, n;
+  uint8_t b[ENM_APP_CMD_MAX];
+  if (c.argc == 1) {  // what the area is
+    storeOpen();
+    o.printf("@%s ok size=%u chunk=%u unsaved=%u\n", c.id, (unsigned)MIMUZ_LINK_APP_SIZE, (unsigned)ENM_APP_CMD_MAX, appUnsavedChanges() ? 1 : 0);
+  } else if (!strcmp(c.argv[1], "read")) {  // app read <offset> <length>
+    if (c.argc != 4) { cmdErr(c, o, "usage:app_read_<offset>_<length>"); return; }
+    if (!cmdUint(c.argv[2], off) || !cmdUint(c.argv[3], n) || n < 1 || n > ENM_APP_CMD_MAX) { cmdErr(c, o, "bad_value"); return; }
+    if (!appRead(off, b, n)) { cmdErr(c, o, "bad_range"); return; }
+    o.printf("@%s ok offset=%u length=%u data=", c.id, (unsigned)off, (unsigned)n);
+    for (uint32_t i = 0; i < n; i++) o.printf("%02X", b[i]);
+    o.print("\n");
+  } else if (!strcmp(c.argv[1], "write")) {  // app write <offset> <hex> (into the cache)
+    if (c.argc != 4) { cmdErr(c, o, "usage:app_write_<offset>_<hex>"); return; }
+    size_t hl = strlen(c.argv[3]);
+    if (!cmdUint(c.argv[2], off) || hl < 2 || (hl & 1) || hl > 2 * ENM_APP_CMD_MAX) { cmdErr(c, o, "bad_value"); return; }
+    n = hl / 2;
+    for (uint32_t i = 0; i < n; i++) {
+      int hi = appHexDigit(c.argv[3][2 * i]), lo = appHexDigit(c.argv[3][2 * i + 1]);
+      if (hi < 0 || lo < 0) { cmdErr(c, o, "bad_value"); return; }
+      b[i] = (uint8_t)(hi << 4 | lo);
+    }
+    if (!appWrite(off, b, n)) { cmdErr(c, o, "bad_range"); return; }
+    if (appWriteHandler) appWriteHandler(off, n);
+    o.printf("@%s ok offset=%u length=%u\n", c.id, (unsigned)off, (unsigned)n);
+  } else if (!strcmp(c.argv[1], "clear")) {  // app clear (the cache)
+    appClear();
+    if (appWriteHandler) appWriteHandler(0, MIMUZ_LINK_APP_SIZE);
+    o.printf("@%s ok size=%u\n", c.id, (unsigned)MIMUZ_LINK_APP_SIZE);
+  } else if (!strcmp(c.argv[1], "flush")) {  // app flush (save the cache)
+    if (!appFlush()) { cmdErr(c, o, "save_failed"); return; }
+    o.printf("@%s ok unsaved=%u\n", c.id, appUnsavedChanges() ? 1 : 0);
+  } else cmdErr(c, o, "usage:app_[read|write|clear|flush]");
+}
+
 // ---- Config commands (called from mimuz_link_cmd.h) ----
 static void cmdPrintSettings(Print &o) {
   o.printf(" rx_channels=0x%04X noteon_max_age_ms=%u phy_rate=%u label=%s", rxChMask, noteOnMaxAgeMs, rateIdx, label);
 }
 static void cmdExec(const Cmd &c, Print &o) {
   if (cmdIs(c, "info")) {
-    o.printf("@%s ok name=%s kind=client model=%s fw=%s transport=%s connected=%d port=%d radio_channel=%u bridge=%02X:%02X:%02X:%02X:%02X:%02X label=%s\n", c.id,
+    o.printf("@%s ok name=%s kind=client model=%s fw=%s transport=%s connected=%d port=%d radio_channel=%u bridge=%02X:%02X:%02X:%02X:%02X:%02X awake_max_ms=%lu label=%s\n", c.id,
              devName, devModel, MIMUZ_LINK_VERSION, mode == MODE_ESPNOW ? "espnow" : "ble", (int)isConnected(), myPort + 1, bridgeCh, peerMac[0],
-             peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5], label);
+             peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5], (unsigned long)awakeMaxMs, label);
   } else if (cmdIs(c, "get")) {
     if (c.argc == 1) {
       o.printf("@%s ok", c.id);
@@ -1087,7 +1357,20 @@ static void cmdExec(const Cmd &c, Print &o) {
     }
     cmdPendingRadioRestart = (c.argc > 1 && !strcmp(c.argv[1], "wifi")) ? 2 : 1;
     o.printf("@%s ok restarting_radio\n", c.id);
-  } else if (cmdIs(c, "reset")) {  // reset settings to their defaults
+  } else if (cmdIs(c, "app")) {  // the application area (the sketch's own saved data)
+    cmdApp(c, o);
+  } else if (cmdIs(c, "awake")) {  // host awake: awake [<ms>] (0 = end the hold); without <ms> it only tells
+    if (c.argc > 1) {
+      uint32_t v;
+      if (!cmdUint(c.argv[1], v)) { cmdErr(c, o, "bad_value"); return; }
+      if (v && !awakeMaxMs) { cmdErr(c, o, "not_allowed"); return; }
+      awakeHoldMs = v > awakeMaxMs ? awakeMaxMs : v;
+      awakeFromMs = millis();
+      sleepApply();
+    }
+    o.printf("@%s ok awake_ms=%lu awake_max_ms=%lu idle_sleep_ms=%lu\n", c.id, (unsigned long)awakeLeft(), (unsigned long)awakeMaxMs,
+             (unsigned long)sleepSketchMs);
+  } else if (cmdIs(c, "reset")) {  // reset settings to their defaults (the application area is kept)
     resetSettings();
     o.printf("@%s ok", c.id);
     cmdPrintSettings(o);
@@ -1102,6 +1385,9 @@ static void cmdExec(const Cmd &c, Print &o) {
   } else cmdErr(c, o, "unknown_command");
 }
 static void cmdAfter() {
+  // A client waiting on BLE restarts now and then to look for its bridge (see loop()); not while it is being set up
+  // over the serial port, which would lose commands and what "app write" has not flushed yet
+  bleIdleSince = millis();
   if (cmdPendingRadioRestart) {
     bool wifi = cmdPendingRadioRestart == 2;
     cmdPendingRadioRestart = 0;
@@ -1118,7 +1404,8 @@ static void cmdAfter() {
 static Transport begin(const Config &cfg) {
   uint32_t req = bootReq;
   bootReq = 0;
-  prefs.begin("enm", false);
+  if (!radioMux) radioMux = xSemaphoreCreateMutex();
+  storeOpen();
   loadSettings();  // load saved settings (MIDI channels to listen to, PHY rate, etc.)
   bool repair = cfg.repair || req == BOOTREQ_REPAIR;
   enm_make_uid(devUid);
@@ -1126,13 +1413,14 @@ static Transport begin(const Config &cfg) {
   Serial.printf("\n%s\n", devName);
   if (cfg.model && enm_model_valid(cfg.model)) strlcpy(devModel, cfg.model, sizeof(devModel));
   else Serial.printf("model \"%s\" ignored (up to %d of A-Z a-z 0-9 - _ .)\n", cfg.model ? cfg.model : "", ENM_MODEL_MAX);
+  // Created before the radio starts: the bridge sends MIDI as soon as it accepts the connection, while begin() is still running
+  evq = xQueueCreate(192, sizeof(RxEv));  // large enough not to overflow even with consecutive batched arrivals (up to 64 each)
   // The transport is chosen automatically: ESP-NOW if the bridge is reachable, otherwise BLE (fixed to BLE after restart(BOOT_BLE))
   mode = req == BOOTREQ_BLE ? MODE_BLE : decideTransport(repair);
   bleForced = req == BOOTREQ_BLE;
   bleHaveBridge = prefs.getUChar("bch", 0) >= 1;
   bleIdleSince = millis();
 
-  evq = xQueueCreate(192, sizeof(RxEv));  // large enough not to overflow even with consecutive batched arrivals (up to 64 each)
   pingReq = xQueueCreate(2, sizeof(uint32_t));
   if (mode == MODE_BLE) bleBegin();
   c6Txq = xQueueCreate(C6_TXQ_LEN, sizeof(enm_pkt_t));
@@ -1172,6 +1460,7 @@ static void loop() {
         relayHaveDone = true;
       }
       if (enmSendRaw(rbuf, ENM_HDR_LEN + len) != ESP_OK) sendErr++;
+      lastActMs = millis();  // a reply to a relayed command counts as activity (see "Idle sleep")
       relayPending = false;
       if (!again) {
         delay(30);  // wait for the reply to go out
@@ -1233,10 +1522,33 @@ static void loop() {
         delay(500);
       }
     }
+    // Host awake: the hold is over -> the sketch's idle time again
+    if (awakeHoldMs && !awakeLeft()) {
+      awakeHoldMs = 0;
+      sleepApply();
+    }
+    // Idle sleep: tell the bridge the idle time (asked a few times; a bridge that does not know PKT_POWER never answers)
+    if (powerDirty || (sleepReqMs && sleepGrantedMs != sleepReqMs && powerTries < 3 && millis() - powerSentMs > 500)) {
+      if (powerDirty) powerTries = 0;
+      powerDirty = false;
+      radioWake();
+      enm_pkt_t pp;
+      enm_init(pp, PKT_POWER);
+      pp.aux = (uint16_t)(sleepReqMs / 100);
+      pp.t_us = now_us();
+      if (enmSend(pp)) {
+        powerTries++;
+        powerSentMs = millis();
+      } else {
+        powerDirty = true;
+      }
+    }
+    radioSleepIfIdle();
     // Keepalive. Right after a failed delivery, send at a shorter interval to notice sooner
     if (millis() - lastTxMs >= (failStreak ? 300u : (uint32_t)ENM_KEEPALIVE_MS)) {
       enm_pkt_t p;
       enm_init(p, PKT_KEEPALIVE);
+      p.aux = (uint16_t)(sleepGrantedMs / 100);
       p.t_us = now_us();
       enmSend(p);
     }
@@ -1256,7 +1568,8 @@ static void loop() {
   }
   // Even while waiting on BLE, search for the bridge occasionally if one is registered.
   // (The bridge takes about 12 s to boot. This lets the C6 connect over ESP-NOW later even if it booted first.)
-  // No search while connected to something over BLE, or when fixed to BLE via serial 'b'.
+  // No search while connected to something over BLE, when fixed to BLE via serial 'b', or for BLE_REPROBE_MS after a
+  // config command (the client is being set up over the serial port).
   if (mode == MODE_BLE && !bleConn && !bleForced && bleHaveBridge && millis() - bleIdleSince > BLE_REPROBE_MS) {
     Serial.println("BLE idle: looking for the bridge again...");
     Serial.flush();

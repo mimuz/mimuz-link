@@ -10,6 +10,9 @@
  - 2026/11/23 : Start Writing
  - 2026/11/23 : Runs in Node.js too (node-midi-access.mjs on @julusian/midi)
  - 2026/11/24 : MimuzDevice, the base class of device drivers (applications import only the device driver)
+ - 2026/11/27 : Application area of a client (appRead, appWrite, appClear, appFlush)
+ - 2026/11/27 : A client on its own USB serial port (SerialClient on Web Serial, MimuzDevice.openSerial)
+ - 2026/12/05 : Host awake: MimuzDevice.keepAwake() keeps a client that allows it awake while the application uses it
 
 */
 // The low-level driver of mimuz-link for web pages. It finds the bridges among the Web MIDI ports, learns which client
@@ -34,6 +37,12 @@
 //   - Clients without a bridge are BLE-MIDI devices named "mi:muz:conESP32C6-<unique ID>". They do not answer SysEx,
 //     so over BLE only the device name is known (no label, no model, no config commands).
 //   - Config commands go to a bridge as SysEx (cmd 03) and are relayed by the bridge to a client ("port <n> ...").
+//   - A client's application area (APP_SIZE bytes of its non-volatile memory, for the data of its sketch and device
+//     driver) is read and written with the "app" config command, APP_CHUNK bytes per command. Writes go to a cache
+//     on the client; appFlush() saves it to the flash.
+//   - A client plugged into the PC by itself is reached over its USB serial port (Web Serial): SerialClient, and
+//     openSerial() of MimuzDevice. It takes the same config commands as lines of text, so a page can set a device up
+//     without a bridge. No MIDI goes over the serial port.
 // Web MIDI must be allowed with SysEx: without it the bridges cannot be asked anything.
 // In Node.js (20 or later) the same code runs on node-midi-access.mjs, which needs @julusian/midi:
 //   const link = await new MimuzLink({ nodeMidi: await import('@julusian/midi') }).init();
@@ -45,6 +54,9 @@
 export const NAME_PREFIX = { bridge: 'mi:muz:bridgeESPS3-', client: 'mi:muz:conESP32C6-' };
 export const UID_LEN = 11;
 export const NUM_PORTS = 8;
+export const APP_SIZE = 1024;    // bytes in a client's application area
+export const APP_CHUNK = 64;     // bytes carried by one "app read" / "app write" command
+export const AWAKE_LEASE_MS = 30000;   // keepAwake(): how long one "awake" command keeps a client awake; renewed at a third of it
 
 const SX_HEAD = [0xF0, 0x7D, 0x4D, 0x4C];
 const SX_PORT = 0x01;
@@ -58,9 +70,12 @@ const PROBE_TIMEOUT_MS = 400;    // reply to a port inquiry
 const PROBE_TRIES = 3;
 const START_RETRY_MS = 2000;     // a bridge does not answer while it surveys the radio channels (about 12 s after start)
 const SCAN_DELAY_MS = 300;       // Web MIDI reports ports one by one; wait until they settle
+const SERIAL_BAUD = 115200;
+const SERIAL_START_MS = 15000;   // a client does not answer while it starts (it looks for its bridge first)
+const SERIAL_START_TRY_MS = 1500;
 
 // Keys whose values are names, never numbers (a label "007" must stay "007")
-const TEXT_KEYS = new Set(['label', 'name', 'mac', 'bridge', 'fw', 'model']);
+const TEXT_KEYS = new Set(['label', 'name', 'mac', 'bridge', 'fw', 'model', 'data']);
 
 // "a=1 b=x" -> { a: 1, b: 'x' } (numbers become numbers, everything else stays a string)
 export function parseFields(text) {
@@ -98,6 +113,19 @@ function trySend(output, data) {
   }
 }
 
+// Bytes given as a Uint8Array, another typed array, a DataView, an ArrayBuffer or an array of numbers; null otherwise
+function toBytes(d) {
+  if (d instanceof Uint8Array) return d;
+  if (ArrayBuffer.isView(d)) return new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
+  if (d instanceof ArrayBuffer) return new Uint8Array(d);
+  if (Array.isArray(d) && d.every((v) => Number.isInteger(v) && v >= 0 && v <= 255)) return Uint8Array.from(d);
+  return null;
+}
+
+function appRangeOk(offset, length) {
+  return Number.isInteger(offset) && Number.isInteger(length) && offset >= 0 && length >= 0 && offset + length <= APP_SIZE;
+}
+
 function isSysEx(d) {
   if (d.length < 6 || d[0] !== 0xF0 || d[d.length - 1] !== 0xF7) return false;
   for (let i = 1; i < 4; i++) if (d[i] !== SX_HEAD[i]) return false;
@@ -120,6 +148,61 @@ const MidiSend = {
   pitchBend(ch, value, at) {
     const v = Math.max(0, Math.min(16383, Math.round(value) + 8192));
     return this.send([0xE0 | ((ch - 1) & 15), v & 127, v >> 7], at);
+  },
+};
+
+// The application area of a client: APP_SIZE bytes of its non-volatile memory for the data of its sketch and device
+// driver (what the bytes mean is up to them). Carried by "app" config commands of APP_CHUNK bytes each, so a whole
+// area takes 16 commands. Reading and writing use a cache on the client; appFlush() saves it to the flash (what is
+// not flushed is lost when the client restarts). Like command(), these reject when a reply does not arrive in time.
+// For Client and SerialClient: both have command().
+const AppArea = {
+  // Reads length bytes at offset (default: the whole area). Resolves { ok: true, data: Uint8Array } or { ok: false, error }.
+  async appRead(offset = 0, length = APP_SIZE - offset) {
+    if (!appRangeOk(offset, length)) return { ok: false, error: 'bad_range', data: null };
+    const data = new Uint8Array(length);
+    for (let at = 0; at < length;) {
+      const n = Math.min(APP_CHUNK, length - at);
+      const r = await this.command(`app read ${offset + at} ${n}`);
+      if (!r.ok) return { ok: false, error: r.error, data: null };
+      const hex = String(r.fields.data ?? '');
+      if (r.fields.offset !== offset + at || hex.length !== 2 * n || !/^[0-9A-Fa-f]*$/.test(hex)) return { ok: false, error: 'bad_reply', data: null };
+      for (let i = 0; i < n; i++) data[at + i] = parseInt(hex.slice(2 * i, 2 * i + 2), 16);
+      at += n;
+    }
+    return { ok: true, data };
+  },
+
+  // Writes data (Uint8Array, another typed array, DataView, ArrayBuffer or array of bytes) at offset, into the
+  // client's cache: the sketch sees it at once, and appFlush() saves it. Resolves { ok: true, length } or
+  // { ok: false, error, length: the bytes written before the failure }.
+  async appWrite(offset, data) {
+    const bytes = toBytes(data);
+    if (!bytes) return { ok: false, error: 'bad_value', length: 0 };
+    if (!appRangeOk(offset, bytes.length)) return { ok: false, error: 'bad_range', length: 0 };
+    for (let at = 0; at < bytes.length;) {
+      const n = Math.min(APP_CHUNK, bytes.length - at);
+      let hex = '';
+      for (let i = 0; i < n; i++) hex += bytes[at + i].toString(16).padStart(2, '0').toUpperCase();
+      const r = await this.command(`app write ${offset + at} ${hex}`);
+      if (!r.ok) return { ok: false, error: r.error, length: at };
+      at += n;
+    }
+    return { ok: true, length: bytes.length };
+  },
+
+  // Sets the whole area back to zeros, in the client's cache (saved by appFlush()). Resolves { ok: true } or
+  // { ok: false, error }.
+  async appClear() {
+    const r = await this.command('app clear');
+    return r.ok ? { ok: true } : { ok: false, error: r.error };
+  },
+
+  // Saves the client's cache to its flash (only the parts that changed). Call it once after a group of appWrite().
+  // Resolves { ok: true } or { ok: false, error }.
+  async appFlush() {
+    const r = await this.command('app flush');
+    return r.ok ? { ok: true } : { ok: false, error: r.error };
   },
 };
 
@@ -208,7 +291,7 @@ export class Client extends Emitter {
     this.link.emit('midi', detail);
   }
 }
-Object.assign(Client.prototype, MidiSend);
+Object.assign(Client.prototype, MidiSend, AppArea);
 
 // ======================================================================================================
 // ClientRef: follows whichever connected client matches a selector ({ name, label, model, via }; all given keys must
@@ -239,6 +322,10 @@ export class ClientRef extends Emitter {
   send(data, timeStamp) { return this.client ? this.client.send(data, timeStamp) : false; }
   command(text, opt) { return this.client ? this.client.command(text, opt) : Promise.resolve({ ok: false, error: 'not_connected', items: [], text: '' }); }
   setLabel(label) { return this.client ? this.client.setLabel(label) : Promise.resolve({ ok: false, error: 'not_connected', items: [], text: '' }); }
+  appRead(offset, length) { return this.client ? this.client.appRead(offset, length) : Promise.resolve({ ok: false, error: 'not_connected', data: null }); }
+  appWrite(offset, data) { return this.client ? this.client.appWrite(offset, data) : Promise.resolve({ ok: false, error: 'not_connected', length: 0 }); }
+  appClear() { return this.client ? this.client.appClear() : Promise.resolve({ ok: false, error: 'not_connected' }); }
+  appFlush() { return this.client ? this.client.appFlush() : Promise.resolve({ ok: false, error: 'not_connected' }); }
 
   // Resolves when a matching client is connected (rejects after timeout ms; 0 = wait for ever)
   ready({ timeout = 0 } = {}) {
@@ -754,6 +841,230 @@ export default class MimuzLink extends Emitter {
 }
 
 // ======================================================================================================
+// SerialClient: one client plugged into the PC, on its own USB serial port (Web Serial; Chrome or Edge, in a secure
+// context). For setting a device up without a bridge: config commands, the label and the application area. No MIDI
+// goes over the serial port, so sending returns false and there are no 'midi' events.
+//   const dev = await SerialClient.request();     // the browser shows its port chooser: call it from a click
+//   await dev.open();                             // rejects when the port does not open or no client answers
+//   await dev.appWrite(0, [1, 2, 3]); await dev.appFlush();
+//   await dev.close();
+// It has the members of a ClientRef that make sense here (name, label, model, connected, via = 'serial', command(),
+// setLabel(), appRead() ..., ready(), release()), so MimuzDevice can follow one in place of a ClientRef.
+//   events: 'connect', 'disconnect' (closed or unplugged), 'change' (label changed), 'line' ({ dir: 'out' | 'in',
+//           text }: every line to and from the device, its log included)
+// ======================================================================================================
+export class SerialClient extends Emitter {
+  // Whether this browser has Web Serial
+  static get available() { return !!globalThis.navigator?.serial; }
+
+  // Lets the user choose a serial port (options: those of navigator.serial.requestPort(), e.g. { filters }).
+  // Resolves a SerialClient that is not open yet; rejects when the chooser is closed or there is no Web Serial.
+  static async request(options) {
+    if (!SerialClient.available) throw new Error('This browser has no Web Serial.');
+    return new SerialClient(await navigator.serial.requestPort(options));
+  }
+
+  // port: a SerialPort of Web Serial (or an object with the same open/close/setSignals/readable/writable)
+  constructor(port) {
+    super();
+    this.serialPort = port;
+    this.info = null;       // the reply of "info" ({ name, kind, model, fw, transport, label, ... })
+    this.name = '';
+    this.label = '';
+    this.model = '';
+    this.connected = false;
+    this.busy = false;
+    this._open = false;
+    this._queue = [];
+    this._pending = null;   // { id, resolve, items, timer }
+    this._nextId = 1000 + Math.floor(Math.random() * 8000);
+    this._reader = null;
+    this._writer = null;
+  }
+
+  get via() { return this.connected ? 'serial' : null; }
+  get port() { return 0; }          // bridge port: none
+  get bridge() { return null; }
+  get client() { return null; }
+  get selector() { return {}; }
+
+  // Opens the port and asks the device what it is. A client that is still starting (it looks for its bridge first)
+  // is asked again for up to 15 s. Resolves this; rejects (port closed again) when the port does not open, nothing
+  // answers, or the device is not a client.
+  async open() {
+    if (this._open) return this;
+    const port = this.serialPort;
+    await port.open({ baudRate: SERIAL_BAUD });
+    // DTR on: a client resets when its port is opened with DTR off
+    await port.setSignals?.({ dataTerminalReady: true, requestToSend: false });
+    this._open = true;
+    const enc = new TextEncoderStream();
+    this._writeClosed = enc.readable.pipeTo(port.writable).catch(() => {});
+    this._writer = enc.writable.getWriter();
+    this._readLoop();
+    let why = 'the device does not answer';
+    for (const until = Date.now() + SERIAL_START_MS; this._open;) {
+      try {
+        const r = await this.command('info', { timeout: SERIAL_START_TRY_MS });
+        if (r.ok && r.fields.kind === 'client') { this.info = r.fields; break; }
+        why = r.ok ? `the device is a ${r.fields.kind ?? 'unknown device'}, not a client` : r.error;
+        break;
+      } catch {
+        if (Date.now() >= until) break;
+      }
+    }
+    if (!this.info) {
+      await this.close();
+      throw new Error(why);
+    }
+    this.name = String(this.info.name ?? '');
+    this.label = String(this.info.label ?? '');
+    this.model = String(this.info.model ?? '');
+    this.connected = true;
+    this.emit('connect');
+    return this;
+  }
+
+  // Closes the port ('disconnect' is told if it was connected)
+  async close() {
+    if (!this._open) return;
+    this._open = false;
+    try { await this._reader?.cancel(); } catch { /* already closed */ }
+    try { await this._writer?.close(); } catch { /* already closed */ }
+    try { await this._writeClosed; } catch { /* ignore */ }
+    try { await this.serialPort.close(); } catch { /* ignore */ }
+    this._lost('closed');
+  }
+  release() { return this.close(); }
+
+  // No MIDI over the serial port
+  send() { return false; }
+
+  // A config command run on the client (see docs/config-commands.md). Commands are queued and sent one at a time.
+  // Resolves { ok, fields, items, error, text }; rejects with Error('timeout: ...') when no reply arrives in time.
+  command(text, { timeout = DEFAULT_TIMEOUT_MS } = {}) {
+    return new Promise((resolve, reject) => {
+      this._queue.push({ text, timeout, resolve, reject });
+      this._pump();
+    });
+  }
+
+  async setLabel(label) {
+    const r = await this.command(`set label ${label || '-'}`);
+    if (r.ok && String(r.fields.label ?? '') !== this.label) {
+      this.label = String(r.fields.label ?? '');
+      this.emit('change');
+    }
+    return r;
+  }
+
+  // Resolves this when it is connected (as ClientRef.ready(); a closed port does not come back by itself)
+  ready() { return this.connected ? Promise.resolve(this) : Promise.reject(new Error('not_connected')); }
+
+  // ---- internal ----
+
+  async _readLoop() {
+    const dec = new TextDecoderStream();
+    const closed = this.serialPort.readable.pipeTo(dec.writable).catch(() => {});
+    const reader = (this._reader = dec.readable.getReader());
+    let buf = '';
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).replace(/\r$/, '');
+          buf = buf.slice(i + 1);
+          if (line) this._onLine(line);
+        }
+      }
+    } catch { /* the port went away */ } finally {
+      reader.releaseLock();
+      await closed;
+      if (this._open) {  // unplugged
+        this._open = false;
+        try { await this.serialPort.close(); } catch { /* ignore */ }
+        this._lost('unplugged');
+      }
+    }
+  }
+
+  _onLine(line) {
+    this.emit('line', { dir: 'in', text: line });
+    const m = /^@(\d+)\s+(ok|err|\+)\s?(.*)$/.exec(line);
+    if (!m || !this._pending || Number(m[1]) !== this._pending.id) return;
+    const p = this._pending;
+    if (m[2] === '+') {
+      p.items.push(parseFields(m[3]));
+      return;
+    }
+    clearTimeout(p.timer);
+    this._pending = null;
+    p.resolve(m[2] === 'ok'
+      ? { ok: true, fields: parseFields(m[3]), items: p.items, text: m[3] }
+      : { ok: false, error: m[3].trim(), items: p.items, text: m[3] });
+    this._pump();
+  }
+
+  _pump() {
+    if (this._pending || !this._queue.length) {
+      this.busy = !!this._pending;
+      return;
+    }
+    if (!this._open) {
+      this._failAll('not_connected');
+      return;
+    }
+    const c = this._queue.shift();
+    if (/[^\x20-\x7E]/.test(c.text)) {
+      c.resolve({ ok: false, error: 'only ASCII characters can be sent', items: [], text: '' });
+      this._pump();
+      return;
+    }
+    const id = this._nextId;
+    this._nextId = this._nextId >= 9999 ? 1000 : this._nextId + 1;
+    this._pending = {
+      id, items: [], resolve: c.resolve,
+      timer: setTimeout(() => {
+        if (this._pending?.id !== id) return;
+        this._pending = null;
+        c.reject(new Error(`timeout: ${c.text}`));
+        this._pump();
+      }, c.timeout),
+    };
+    this.busy = true;
+    this.emit('line', { dir: 'out', text: `@${id} ${c.text}` });
+    this._writer.write(`@${id} ${c.text}\n`).catch((e) => {
+      if (this._pending?.id !== id) return;
+      clearTimeout(this._pending.timer);
+      this._pending = null;
+      c.resolve({ ok: false, error: e.message, items: [], text: '' });
+      this._pump();
+    });
+  }
+
+  _failAll(why) {
+    if (this._pending) {
+      clearTimeout(this._pending.timer);
+      this._pending.resolve({ ok: false, error: why, items: this._pending.items, text: '' });
+      this._pending = null;
+    }
+    for (const c of this._queue.splice(0)) c.resolve({ ok: false, error: why, items: [], text: '' });
+    this.busy = false;
+  }
+
+  _lost(why) {
+    this._failAll(why);
+    if (!this.connected) return;
+    this.connected = false;
+    this.emit('disconnect');
+  }
+}
+Object.assign(SerialClient.prototype, AppArea);
+
+// ======================================================================================================
 // MimuzDevice: the base class of device drivers. A driver for one model extends it, and applications import only the
 // driver: the MimuzLink under it is made when the first driver is opened, shared by every driver of the page (one MIDI
 // access, one permission), and closed when the last one is closed.
@@ -767,9 +1078,20 @@ export default class MimuzLink extends Emitter {
 //   await knob.open();                           // asks for MIDI; rejects with the reason when it is not available
 //   knob.close();
 // It follows the first connected client of its model (and selector) as a ClientRef does, and has the same properties,
-// sending methods, command() and setLabel().
+// sending methods, command(), setLabel() and appRead() / appWrite() / appClear() / appFlush() (the device's settings).
+// A device plugged into the PC by itself is opened with openSerial() instead of open(): the same driver then talks to
+// it over its USB serial port (Web Serial). The config commands and the application area work as through a bridge,
+// so the driver's settings methods need no bridge; there is no MIDI (sending returns false, no 'midi' events).
+//   button.onclick = async () => { await knob.openSerial(); ... };   // from a click: the browser shows its port chooser
 //   events: 'connect', 'disconnect', 'change', 'midi' ({ data, timeStamp, client }: every message, after onMidi), and
 //           the driver's own
+// Host awake: a client that sleeps when idle (to save its battery) hears nothing from the PC while it sleeps. While the
+// application uses the device (for example while its song plays), keepAwake(true) keeps it awake, if its firmware
+// allows it (awake_max_ms of its info): the driver sends the config command "awake <leaseMs>" now and again at a third
+// of the time. keepAwake(false) stops renewing, and the client sleeps again when the time is over (so that several
+// pages that use the same device do not end each other's hold; { release: true } ends it at once). A sleeping client
+// cannot be woken from the PC: what could not be sent is sent when the device next sends something or connects.
+//   awakeMaxMs : as the device allows (0 = not allowed or older firmware), null until it has answered
 // ======================================================================================================
 let shared = null;   // { link, users: Set<MimuzDevice>, opening: Promise<MimuzLink> }
 
@@ -804,9 +1126,56 @@ export class MimuzDevice extends Emitter {
     this._shared = null;
     this._fwd = (e) => this.emit(e.type, e.detail);
     this._midi = (e) => {
+      if (this._awake.retry) this._awakeSend();   // it has just sent, so it is listening
       this.onMidi(e.detail.data, e.detail.timeStamp);
       this.emit('midi', e.detail);
     };
+    this.awakeMaxMs = null;
+    this._awake = { on: false, leaseMs: AWAKE_LEASE_MS, timer: null, busy: false, retry: false };
+    this._awakeConnect = () => { if (this._awake.on) this._awakeSend(); };
+  }
+
+  // Host awake (see above): on = the application uses the device now. options: { leaseMs } (default AWAKE_LEASE_MS;
+  // the device shortens it to what it allows), { release: true } with on = false: end the hold at once
+  keepAwake(on, { leaseMs = AWAKE_LEASE_MS, release = false } = {}) {
+    const a = this._awake;
+    a.on = !!on;
+    a.leaseMs = leaseMs;
+    a.retry = false;
+    clearTimeout(a.timer);
+    a.timer = null;
+    if (a.on) this._awakeSend();
+    else if (release && this.awakeMaxMs) this._awakeCommand('awake 0');
+  }
+
+  get keepingAwake() { return this._awake.on; }
+
+  async _awakeSend() {
+    const a = this._awake;
+    if (!a.on || a.busy) return;
+    a.busy = true;
+    a.retry = false;
+    const r = await this._awakeCommand(`awake ${Math.max(1000, Math.round(a.leaseMs))}`);
+    a.busy = false;
+    if (!a.on) return;
+    if (r.ok) {
+      this.awakeMaxMs = r.fields.awake_max_ms ?? 0;
+      const held = r.fields.awake_ms || a.leaseMs;
+      a.timer = setTimeout(() => { a.timer = null; this._awakeSend(); }, Math.max(1000, held / 3));
+      a.timer.unref?.();   // Node.js: does not keep the process running
+    } else if (/^(not_allowed|unknown_command)/.test(r.error)) {
+      this.awakeMaxMs = 0;   // the firmware does not allow it, or is older: no more tries until it connects again
+    } else {
+      a.retry = true;        // asleep, not connected, no answer: when it next sends something or connects
+    }
+  }
+
+  async _awakeCommand(text) {
+    try {
+      return await this.command(text);
+    } catch (e) {
+      return { ok: false, error: e.message, items: [], text: '' };
+    }
   }
 
   // options: those of new MimuzLink() for the shared link (only the first open() uses them; in Node.js
@@ -826,13 +1195,42 @@ export class MimuzDevice extends Emitter {
     this.link = link;
     this.ref = link.client(this.selector);
     for (const t of ['connect', 'disconnect', 'change']) this.ref.addEventListener(t, this._fwd);
+    this.ref.addEventListener('connect', this._awakeConnect);
     this.ref.addEventListener('midi', this._midi);
     return this;
   }
 
-  // Stops following; the shared link is closed when no driver uses it any more (in Node.js the process can then end)
+  // Opens the device over its USB serial port (Web Serial) instead of MIDI: for setting it up without a bridge.
+  // Call it from a click (the browser shows its port chooser) while the driver is not open.
+  // options: { port } = a SerialPort the page already has; otherwise those of navigator.serial.requestPort()
+  // (e.g. { filters }). Rejects with the reason when the chooser is closed, nothing answers, or the device is of
+  // another model. Resolves the driver; 'connect' is told as with open().
+  async openSerial(options = {}) {
+    if (this.ref) throw new Error('already_open');
+    const { port, ...requestOptions } = options;
+    const dev = port ? new SerialClient(port) : await SerialClient.request(requestOptions);
+    await dev.open();
+    const model = this.constructor.model;
+    if (model && dev.model !== model) {
+      await dev.close();
+      throw new Error(`This device is not a ${model} (its model is "${dev.model}").`);
+    }
+    if (this.ref) {  // opened meanwhile
+      await dev.close();
+      throw new Error('already_open');
+    }
+    this.ref = dev;
+    for (const t of ['disconnect', 'change']) dev.addEventListener(t, this._fwd);
+    this.emit('connect');
+    return this;
+  }
+
+  // Stops following; the shared link is closed when no driver uses it any more (in Node.js the process can then end).
+  // A serial port opened with openSerial() is closed.
   close() {
     if (!this.ref) return;
+    clearTimeout(this._awake.timer);
+    this._awake = { ...this._awake, on: false, timer: null, retry: false };
     this.ref.release();
     this.ref = null;
     this.link = null;
@@ -862,6 +1260,10 @@ export class MimuzDevice extends Emitter {
   send(data, timeStamp) { return this.ref ? this.ref.send(data, timeStamp) : false; }
   command(text, opt) { return this.ref ? this.ref.command(text, opt) : Promise.resolve({ ok: false, error: 'not_open', items: [], text: '' }); }
   setLabel(label) { return this.ref ? this.ref.setLabel(label) : Promise.resolve({ ok: false, error: 'not_open', items: [], text: '' }); }
+  appRead(offset, length) { return this.ref ? this.ref.appRead(offset, length) : Promise.resolve({ ok: false, error: 'not_open', data: null }); }
+  appWrite(offset, data) { return this.ref ? this.ref.appWrite(offset, data) : Promise.resolve({ ok: false, error: 'not_open', length: 0 }); }
+  appClear() { return this.ref ? this.ref.appClear() : Promise.resolve({ ok: false, error: 'not_open' }); }
+  appFlush() { return this.ref ? this.ref.appFlush() : Promise.resolve({ ok: false, error: 'not_open' }); }
 
   // Resolves this once a matching client is connected (rejects after timeout ms; 0 = wait for ever)
   async ready(opt) {

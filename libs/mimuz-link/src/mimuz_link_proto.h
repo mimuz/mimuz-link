@@ -13,6 +13,7 @@
  - 2026/11/22 : Client label (PKT_LABEL)
  - 2026/11/23 : Stop the build on an esp32 core other than the verified one (MIMUZ_LINK_ALLOW_UNTESTED_CORE)
  - 2026/11/23 : Client model (what kind of device a client is), sent with the label
+ - 2026/11/30 : Idle sleep for clients that mostly send (PKT_POWER, PKT_POWER_OK)
 
 */
 // mimuz-link: protocol definitions (shared by client and bridge)
@@ -158,6 +159,23 @@ static inline bool enm_is_note_on(const uint8_t *m) { return (m[0] & 0xF0) == 0x
 // The C6 sends KEEPALIVE only when it has sent nothing for ENM_KEEPALIVE_MS (never while being played).
 #define ENM_KEEPALIVE_MS 5000
 #define ENM_PORT_TIMEOUT_MS 16000  // the bridge frees the port if nothing arrives for this long (3 KEEPALIVE periods)
+// Idle sleep (for clients that mostly send, such as controllers; a client that waits for MIDI must not use it):
+//   A client may stop listening after it has sent nothing for a while, to save power. A sleeping client still sends
+//   (the first message costs about 0.3 ms more) but receives nothing, so the bridge has to know.
+//   - The sketch asks for it (the library never sleeps by itself). The client sends PKT_POWER with the idle time
+//     (aux, in 100 ms units; 0 = stay awake) after every connect and whenever it changes; the bridge answers
+//     PKT_POWER_OK with the same value. The client sleeps only after that answer, so it stays awake with a bridge
+//     that does not know PKT_POWER.
+//   - Activity = the client sending MIDI or a reply to a relayed config command. Both sides time the idle period
+//     from the last activity: the client from sending it, the bridge from receiving it.
+//   - While the idle time has passed, the bridge drops everything addressed to that client (MIDI from the PC and from
+//     other clients, relayed commands, label requests, channel announcements). It stops ENM_SLEEP_GUARD_MS early.
+//   - KEEPALIVE carries the approved idle time (aux), so a bridge that restarted learns it again.
+//   - Host awake (client library only, no packet of its own): when the sketch allows it, the "awake <ms>" config
+//     command from the PC keeps the client awake for a while. The client then asks for 0 with PKT_POWER, and for its
+//     idle time again when the time is over, so the bridge always knows.
+#define ENM_SLEEP_MIN_MS 1000
+#define ENM_SLEEP_GUARD_MS 300
 #define ENM_REJECT_UNREGISTERED 1
 #define ENM_REJECT_FULL 2
 
@@ -171,7 +189,7 @@ enum : uint8_t {
   PKT_CONNECT = 12,    // C6 -> S3        : connect request (aux = PHY rate index, seq = listen-channel mask, len = flags)
   PKT_CONNECT_OK = 13, // S3 -> C6        : aux = assigned port number (0-based), seq = bridge channel
   PKT_REJECT = 14,     // S3 -> C6        : aux = reason (ENM_REJECT_*)
-  PKT_KEEPALIVE = 15,  // C6 -> S3        : keep the connection alive
+  PKT_KEEPALIVE = 15,  // C6 -> S3        : keep the connection alive (aux = approved idle sleep time in 100 ms units, 0 = none)
   PKT_CH_SWITCH = 16,  // S3 -> C6        : aux = channel about to switch to
   PKT_MIDI_RETRY = 17, // both ways       : resend of undelivered Note Off
   PKT_SUBSCRIBE = 18,  // C6 -> S3        : aux = listen-channel mask (16 bit), len = flags (ENM_SUB_*)
@@ -179,6 +197,8 @@ enum : uint8_t {
   PKT_CMD_REPLY = 20,  // C6 -> S3        : its reply (one line of text)
   PKT_LABEL = 21,      // C6 -> S3        : the client's label, device name and model (see "Client label")
   PKT_LABEL_REQ = 22,  // S3 -> C6        : asks the client to send its label (PKT_LABEL)
+  PKT_POWER = 23,      // C6 -> S3        : idle sleep request (aux = idle time in 100 ms units, 0 = stay awake)
+  PKT_POWER_OK = 24,   // S3 -> C6        : idle sleep approved (aux = the same value)
 };
 
 typedef struct __attribute__((packed)) {

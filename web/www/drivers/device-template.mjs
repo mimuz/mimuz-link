@@ -8,6 +8,7 @@
  ver. history
 
  - 2026/11/24 : Start Writing
+ - 2026/11/27 : Application area (appRead / appWrite / appFlush) and openSerial() in the list of what the base class gives
 
 */
 // To make the driver of a new kind of client:
@@ -23,8 +24,10 @@
 //   await dev.open();                         // asks for MIDI; rejects with the reason when it is not available
 // The base class (MimuzDevice, in mimuz-link.mjs) finds the device and follows it when it reconnects or changes port,
 // shares the MIDI access with the other drivers of the page, and gives connected, label, name, the sending methods
-// (noteOn, noteOff, controlChange, ...; channels 1-16), command(), setLabel(), ready(), close() and the events
-// connect, disconnect, change and midi. See docs/js-driver.md, "Device drivers (MimuzDevice)".
+// (noteOn, noteOff, controlChange, ...; channels 1-16), command(), setLabel(), appRead() / appWrite() / appFlush() (1 KB
+// kept on the device for its settings), ready(), close() and the events connect, disconnect, change and midi.
+// openSerial() opens a device plugged into the PC by itself over its USB serial port instead (settings without a
+// bridge; no MIDI). See docs/js-driver.md, "Device drivers (MimuzDevice)".
 import { MimuzDevice } from './mimuz-link.mjs';
 
 const CHANNEL = 1;  // the MIDI channel the device uses (1-16)

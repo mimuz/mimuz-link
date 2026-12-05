@@ -17,6 +17,7 @@
 - [ステップ 7：デバイスに保存する設定](#ステップ-7デバイスに保存する設定)
 - [ステップ 8：Web ページ用のドライバー](#ステップ-8web-ページ用のドライバー)
 - [ステップ 9：ドライバーを試す](#ステップ-9ドライバーを試す)
+- [ステップ 10：デバイス独自の設定](#ステップ-10デバイス独自の設定)
 - [気をつけること](#気をつけること)
 - [次へ](#次へ)
 
@@ -259,6 +260,8 @@ Web サイトの Firmware uploader が書き込めるのは、このリポジト
 
 `set` で行った設定はクライアントに保存され、ファームウェアを書き直しても残ります。
 
+これらは mimuz-link の設定です。デバイスそのものの設定（MIDI Channel、ボタンが送る Note Number など）は、[ステップ 10](#ステップ-10デバイス独自の設定) で追加します。
+
 ## ステップ 8：Web ページ用のドライバー
 
 アプリケーションは、クライアントのポート番号を使いません。ポートは、クライアントがつながった順で決まるからです。代わりに、モデルごとの小さな **デバイスドライバー** を使います。ドライバーは、モデル（とラベルやデバイス名）でデバイスを見つけ、つながり直しても付いていき、MIDI メッセージをデバイスにとっての意味に置き換えます。
@@ -363,6 +366,278 @@ process.on('SIGINT', () => knob.close());
 ```
 
 `examples/node/` に置き（`npm install` で `@julusian/midi` が入っている場所）、Ctrl-C で止めます。
+
+## ステップ 10：デバイス独自の設定
+
+ここまでは、MIDI Channel、ボタンの Note Number、つまみの Control Change の番号を、スケッチとドライバーの中に固定で書いていました。ボタンを離すと、必ず Note OFF を送っていました。このステップでは、これらをデバイスに保存する設定に変え、ビルドし直さずに PC から変更できるようにします。追加する設定は以下の通りです。
+
+- デバイスが送受信に使う MIDI Channel
+- ボタンが送る Note Number
+- ボタンを離したときに Note OFF を送るか、送らないか
+- つまみの Control Change の番号
+
+mimuz-link は、そのための **アプリケーション領域** を、すべてのクライアントに用意しています。1024 バイトの不揮発メモリーで、中身の使い方はスケッチとドライバーが決めます。読み書きの方法は以下の通りです。
+
+| | 読む | 書く | フラッシュに保存する |
+|---|---|---|---|
+| スケッチ（[Arduino ライブラリ](../arduino-library.md#application-area)（英語）） | `mlink::appRead()` | `mlink::appWrite()` | `mlink::appFlush()` |
+| ドライバー（[Web ドライバー](../js-driver.md#application-area)（英語）） | `appRead()` | `appWrite()` | `appFlush()` |
+| 設定コマンド（[app](../config-commands.md#application-area)（英語）） | `app read` | `app write` | `app flush` |
+
+書き込みで変わるのは、デバイスのメモリー上の写しです。スケッチはその値をすぐに使います。フラッシュに保存するのは **flush** です。いくつかの値を書いてから、最後に 1 回だけ保存します。flush していない変更は、デバイスを再起動すると消えます。
+
+### レイアウトを決める
+
+ステップ 1 と同じように、まずレイアウトを書き出します。スケッチとドライバーは、どちらもこの表に従います。
+
+| オフセット | バイト数 | 設定 | 値 | 既定値 |
+|---|---|---|---|---|
+| 0 | 1 | レイアウトのバージョン | 1 | — |
+| 1 | 1 | MIDI Channel | 1〜16 | 1 |
+| 2 | 1 | ボタンと LED の Note Number | 0〜127 | 60 |
+| 3 | 1 | ボタンを離したときの Note OFF | 1 = 送る、0 = 何も送らない | 1 |
+| 4 | 1 | つまみの Control Change の番号 | 0〜127 | 20 |
+
+一度も書いていない領域は、0 で読めます。先頭のバージョンで、その場合を見分けます（0 は 1 ではないので、既定値を使います）。あとでレイアウトを変えたファームウェアが、古いデータを見分けるのにも使えます。
+
+### スケッチ
+
+`knob1.ino` の **Application** にある定数 `NOTE`、`CHANNEL`、`KNOB_CC` を、アプリケーション領域から読む設定に置き換えます。
+
+```cpp
+static const uint8_t VELOCITY = 100;
+static const uint32_t DEBOUNCE_MS = 10;
+static const uint32_t KNOB_MS = 5;   // how often the knob is read
+
+// Settings kept in the application area, from offset 0 (the driver knob1.mjs uses the same layout)
+struct Settings {
+  uint8_t version;  // SETTINGS_VERSION; anything else: never written, or another layout
+  uint8_t channel;  // MIDI channel, 1-16
+  uint8_t note;     // note of the button and the LED, 0-127
+  uint8_t noteOff;  // 1 = releasing the button sends Note Off, 0 = it sends nothing
+  uint8_t knobCc;   // Control Change number of the knob, 0-127
+};
+static const uint8_t SETTINGS_VERSION = 1;
+static const Settings DEFAULTS = {SETTINGS_VERSION, 1, 60, 1, 20};
+
+// The settings in use (read by loop() and by onMidi(), which runs in another task: single bytes are safe)
+static volatile uint8_t channel;  // 0 = MIDI channel 1
+static volatile uint8_t note;
+static volatile bool sendNoteOff;
+static volatile uint8_t knobCc;
+
+// Takes the settings from the application area; the defaults when it holds none, or values out of range
+static void loadSettings() {
+  Settings s;
+  mlink::appRead(0, &s, sizeof(s));
+  if (s.version != SETTINGS_VERSION || s.channel < 1 || s.channel > 16 || s.note > 127 || s.noteOff > 1 || s.knobCc > 127) s = DEFAULTS;
+  channel = s.channel - 1;
+  note = s.note;
+  sendNoteOff = s.noteOff != 0;
+  knobCc = s.knobCc;
+}
+
+// The PC changed the application area ("app write" / "app clear"): use the new settings at once
+static void onAppWrite(size_t offset, size_t len) {
+  (void)offset;
+  (void)len;
+  loadSettings();
+}
+```
+
+`setup()` で設定を読み、PC が変更したときに知らせてもらうようにします。
+
+```cpp
+  mlink::onMidi(onMidi);
+  mlink::onAppWrite(onAppWrite);
+  loadSettings();  // the application area can be read before begin()
+  mlink::Transport tr = mlink::begin(cfg);
+```
+
+定数を使っていた場所を、設定に置き換えます。
+
+```cpp
+// in onMidi()
+  if ((m[0] & 0x0F) != channel || m[1] != note) return;  // only the button's note
+
+// in readKnob()
+  mlink::sendMidi(0xB0 | channel, knobCc, v);
+
+// in loop(), the button
+  static uint8_t heldChannel = 0, heldNote = 0;  // what the Note On was sent with
+  ...
+    pressed = now;
+    if (pressed) {
+      heldChannel = channel;
+      heldNote = note;
+      mlink::sendMidi(0x90 | heldChannel, heldNote, VELOCITY);
+    } else if (sendNoteOff) {
+      mlink::sendMidi(0x80 | heldChannel, heldNote, 0);  // the same note, even if the settings changed meanwhile
+    }
+```
+
+- `loadSettings()` は、すべての値を確かめます。PC は、領域にどんな値でも書けるためです。
+- `onAppWrite` は、PC から `app write` が届くたびに呼ばれます。新しい設定は、保存の前でもすぐに働きます。
+- ボタンは、Note ON を送ったときの MIDI Channel と Note Number を覚えておきます。ボタンを押している間に設定が変わっても、Note OFF が対応するようにするためです。
+- このスケッチは、領域に書き込みません。デバイスが自分で設定を変える場合（たとえばボタンの操作で）は、`mlink::appWrite()` のあとに `mlink::appFlush()` を呼びます。
+
+ステップ 5 と同じようにビルドして書き込みます。領域はまだ空なので、デバイスは既定値を使い、これまでと同じように動きます。
+
+### ドライバー
+
+ドライバーも、MIDI Channel や番号を定数で持てなくなります。デバイスがつながったときに設定を読み、変更するためのメソッドを持たせます。`knob1.mjs` は次のようになります。
+
+```js
+// knob1.mjs: device driver for the "knob1" clients (made from device-template.mjs)
+//   events: knob ({ value }), button ({ pressed }; with the setting noteOff = false only pressed: true is told),
+//           settings ({ channel, note, noteOff, knobCc }: read from the device or saved), and those of MimuzDevice (connect,
+//           disconnect, change, midi)
+//   methods: setLed(on), loadSettings(), saveSettings({ channel, note, noteOff, knobCc }), and those of MimuzDevice
+import { MimuzDevice } from './mimuz-link.mjs';
+
+// The settings in the device's application area, from offset 0 (the same layout as in knob1.ino):
+//   [version, MIDI channel 1-16, note of the button and the LED, 1 = Note Off when the button is released,
+//    Control Change number of the knob]
+const SETTINGS_VERSION = 1;
+const DEFAULTS = { channel: 1, note: 60, noteOff: true, knobCc: 20 };
+
+export default class Knob1 extends MimuzDevice {
+  static model = 'knob1';
+
+  constructor(sel) {
+    super(sel);
+    this.settings = { ...DEFAULTS };  // what the device uses, as far as the driver knows
+    this.addEventListener('connect', () => this.loadSettings().catch(() => {}));
+  }
+
+  // Every message from the device: the knob and the button become events
+  onMidi(data) {
+    const [status, d1, d2] = data;
+    const { channel, note, knobCc } = this.settings;
+    if (status >= 0xF0 || (status & 0x0F) !== channel - 1) return;  // only channel messages on the device's channel
+    const type = status & 0xF0;
+    if (type === 0xB0 && d1 === knobCc) this.emit('knob', { value: d2 });
+    else if ((type === 0x90 || type === 0x80) && d1 === note) this.emit('button', { pressed: type === 0x90 && d2 > 0 });
+  }
+
+  // The LED follows Note On / Note Off of the button's note
+  setLed(on) {
+    const { channel, note } = this.settings;
+    return on ? this.noteOn(channel, note, 127) : this.noteOff(channel, note);
+  }
+
+  // Reads the settings from the device (done by itself on every connect). Resolves { ok: true } or { ok: false, error }.
+  async loadSettings() {
+    const r = await this.appRead(0, 5);
+    if (!r.ok) return { ok: false, error: r.error };
+    const [version, channel, note, noteOff, knobCc] = r.data;
+    // never written: the defaults
+    this.settings = version === SETTINGS_VERSION ? { channel, note, noteOff: noteOff !== 0, knobCc } : { ...DEFAULTS };
+    this.emit('settings', this.settings);
+    return { ok: true };
+  }
+
+  // Changes settings (any of channel, note, noteOff, knobCc) and saves them on the device. Resolves { ok: true } or { ok: false, error }.
+  async saveSettings(changes) {
+    const next = { ...this.settings, ...changes };
+    if (!(next.channel >= 1 && next.channel <= 16 && next.note >= 0 && next.note <= 127 && next.knobCc >= 0 && next.knobCc <= 127)) {
+      return { ok: false, error: 'bad_value' };
+    }
+    // the device uses them at once ...
+    let r = await this.appWrite(0, [SETTINGS_VERSION, next.channel, next.note, next.noteOff ? 1 : 0, next.knobCc]);
+    if (r.ok) r = await this.appFlush();  // ... and keeps them
+    if (!r.ok) return { ok: false, error: r.error };
+    this.settings = next;
+    this.emit('settings', this.settings);
+    return { ok: true };
+  }
+}
+```
+
+- `appRead(0, 5)` は、使っている 5 バイトだけを読みます。領域全体なら 16 回になるコマンドが、1 回で済みます。
+- `saveSettings()` は、すべての値を 1 回の `appWrite()` で書き、そのあとで `appFlush()` を 1 回だけ呼びます。
+- `settings` イベントは、デバイスが使っている設定をページに伝えます。つながったときと、保存したときに来ます。
+- `noteOff` がオフのとき、デバイスはボタンを離しても何も送りません。そのため `button` イベントは、`pressed: true` のときだけ来ます。
+
+### ページ
+
+`knob1.html` の、LED のチェックボックスの下に、フォームを加えます。
+
+```html
+<fieldset id="settings" disabled>
+  <legend>Settings</legend>
+  <label>MIDI channel <input type="number" id="channel" min="1" max="16"></label>
+  <label>Button note <input type="number" id="note" min="0" max="127"></label>
+  <label><input type="checkbox" id="noteOff"> Note Off on release</label>
+  <label>Knob CC <input type="number" id="knobCc" min="0" max="127"></label>
+  <button id="save">Save</button> <span id="saved"></span>
+</fieldset>
+```
+
+スクリプトの `knob.open()` の前に、次を加えます。
+
+```js
+  knob.addEventListener('settings', (e) => {            // read from the device, or saved
+    $('channel').value = e.detail.channel;
+    $('note').value = e.detail.note;
+    $('noteOff').checked = e.detail.noteOff;
+    $('knobCc').value = e.detail.knobCc;
+    $('settings').disabled = false;
+  });
+  knob.addEventListener('disconnect', () => { $('settings').disabled = true; });
+  $('save').addEventListener('click', async () => {
+    const r = await knob.saveSettings({
+      channel: Number($('channel').value), note: Number($('note').value),
+      noteOff: $('noteOff').checked, knobCc: Number($('knobCc').value),
+    });
+    $('saved').textContent = r.ok ? 'saved' : r.error;
+  });
+```
+
+ページを開き直します。デバイスがつながると、フォームにデバイスの設定が表示されます。**Button note** を 62 に変え、**Note Off on release** のチェックを外して **Save** を押します。ボタンは、押すと Note ON 62 を送り、離しても何も送らなくなります（ページの表示は "pressed" のままになります）。デバイスの電源を入れ直しても、設定は残っています。
+
+### ブリッジなしで設定する（USB）
+
+設定は、デバイスだけを PC につないで、USB シリアルから変えることもできます。必要なのはページだけなので、デバイスと一緒に配る設定ページに向いています。ドライバーは変えません。基底クラスの `openSerial()` が、MIDI の代わりに Web Serial でデバイスを開きます。そのあとの `loadSettings()` と `saveSettings()` は、USB シリアルを通ります。
+
+`knob1.html` の、フォームの上にボタンを加えます。
+
+```html
+<button id="usb">Connect over USB</button>
+```
+
+スクリプトの `knob.open()` の前に、次を加えます。
+
+```js
+  $('usb').addEventListener('click', async () => {      // a device plugged into this PC by itself
+    try {
+      knob.close();                 // stop looking for it on MIDI
+      await knob.openSerial();      // the browser shows its serial port chooser
+    } catch (e) {
+      $('state').textContent = e.message;
+    }
+  });
+```
+
+knob1 を PC につなぎ、ページを開いて **Connect over USB** を押し、デバイスのシリアルポートを選びます。フォームに設定が表示され、**Save** はこれまでと同じように使えます。USB シリアルには MIDI が流れないので、ページのつまみ、ボタン、LED は、ここでは動きません。ブリッジを通して使う状態に戻すには、ページを読み込み直します。
+
+- ブラウザーがポートの選択画面を出すのは、クリックのあとだけです。そのため、`openSerial()` はボタンから呼びます。
+- モデルが違うデバイスは、開けません（`This device is not a knob1 …`）。
+- ポートを開いているほかのプログラム（Arduino IDE のシリアルモニター、コンソールの **Load device (serial)**）は、先に閉じてください。
+
+### 使える接続
+
+- **ブリッジを通したとき**（ESP-NOW）：`open()` のあとのドライバーのメソッドと、コンソールからの `port <n> app …` が使えます。
+- **デバイスの USB シリアル**：`openSerial()` のあとのドライバーのメソッド（Web Serial）が使えます。同じ `app` コマンドを、コンソールの **Load device (serial)** のあとで入力するか、`examples/pc/mlink_config.py` で送ることもできます。デバイスが何につながっていても使えます。たとえば、MIDI Channel 2、Note Number 62、Note OFF なし、Control Change 21 にするには、次のようにします。
+
+```
+@1 app write 0 01023E0015
+@1 ok offset=0 length=5
+@2 app flush
+@2 ok unsaved=0
+```
+
+- **BLE-MIDI のとき**は、PC から領域を読み書きできません（設定コマンドが使えないためです。下を参照）。ただし、保存してある設定は、BLE-MIDI のときもデバイスが **使います**。デバイス自身のメモリーから読むためです。
 
 ## 気をつけること
 

@@ -4,11 +4,12 @@ Bridges and clients are set up with one-line text commands. The same commands re
 
 | Way | How | Used by |
 |---|---|---|
-| USB serial | the line as it is, ending with a line feed | `examples/pc/mlink_config.py`, the web console's **Load device (serial)** |
+| USB serial | the line as it is, ending with a line feed | `examples/pc/mlink_config.py`, the web console's **Load device (serial)**, the [web driver](js-driver.md#serialclient) on Web Serial (a client by itself) |
 | USB-MIDI SysEx, to a bridge | the line inside `F0 7D 4D 4C 03 … F7` ([SysEx](#sysex-over-usb-midi)) | the web console, the [web driver](js-driver.md) |
 | Relayed over the radio, to a client | `port <n> <command…>` sent to its bridge | the same |
 
-So a PC that has only the bridge on USB can set up the bridge and every client on it.
+So a PC that has only the bridge on USB can set up the bridge and every client on it, and a client plugged into a PC
+by itself can be set up from a web page without a bridge.
 
 ## Contents
 
@@ -16,6 +17,7 @@ So a PC that has only the bridge on USB can set up the bridge and every client o
 - [Commands of both](#commands-of-both)
 - [Client settings](#client-settings)
 - [Client commands](#client-commands)
+- [Application area](#application-area)
 - [Bridge settings](#bridge-settings)
 - [Bridge commands](#bridge-commands)
 - [Bridge diagnostics](#bridge-diagnostics)
@@ -35,7 +37,7 @@ device → PC : @<id> ok <key=value …>      success (the last line of a reply)
 - Lines that do not start with `@` are log output, for people to read.
 - Numbers are decimal, or hexadecimal with `0x`.
 - Values written with `set` are saved in non-volatile memory at once (they survive a restart), except the diagnostic
-  keys marked "not saved".
+  keys marked "not saved". The [application area](#application-area) is different: it is saved by `app flush`.
 - A line is up to 180 characters. Only printable ASCII is used.
 - Over USB serial, open the port with DTR on: the C6 resets if the port is opened with DTR off, and the S3 does not
   reply unless DTR is on.
@@ -76,6 +78,7 @@ answer within 1.5 s).
 | `port` | Bridge port 1-8 (0 = none) |
 | `radio_channel` | Radio channel |
 | `bridge` | MAC address of its bridge |
+| `awake_max_ms` | The longest the PC may keep it awake at a time with `awake` (0 = not allowed). Left out by older firmware. |
 | `label` | Label |
 
 `info` of a bridge:
@@ -108,9 +111,50 @@ answer within 1.5 s).
 
 | Command | Effect |
 |---|---|
-| `reset` | Settings back to their defaults (the registration is kept). Replies with the settings. |
+| `reset` | Settings back to their defaults (the registration and the application area are kept). Replies with the settings. |
 | `unpair` | Erases the registration with the bridge and restarts. To connect again, the client has to be paired again, right next to the bridge. |
 | `restart [auto\|ble]` | Restarts. `ble` = stay on BLE-MIDI. |
+| `app …` | Reads and writes the application area, see below. |
+| `awake [<ms>]` | Host awake: keeps a client that sleeps when idle listening for `<ms>` (at most `awake_max_ms`; 0 = end it now), for an application that uses the device. Send it again before the time is over to go on. `ok awake_ms=<left> awake_max_ms=<max> idle_sleep_ms=<the sketch's idle time>`; without `<ms>` it only tells. `err not_allowed` when its sketch does not allow it. Not saved. A sleeping client cannot be reached, so the first `awake` has to come while it listens (soon after it has sent something). |
+
+## Application area
+
+Every client keeps 1024 bytes of non-volatile memory for the application: the data of its sketch and of the device
+driver on the PC (for example what each knob sends). mimuz-link stores the bytes and does not look at them. The sketch
+reads and writes them with [`appRead()` / `appWrite()`](arduino-library.md#application-area), the PC with the commands
+below, or with [`appRead()` / `appWrite()` of the web driver](js-driver.md#application-area), which sends these
+commands.
+
+| Command | Reply |
+|---|---|
+| `app` | `ok size=1024 chunk=64 unsaved=<0\|1>`: the size of the area, the most bytes one `read` or `write` carries, and whether the cache holds changes that are not saved yet. |
+| `app read <offset> <length>` | `ok offset=<offset> length=<length> data=<hex>`. `length` 1-64. Reads the cache. |
+| `app write <offset> <hex>` | Writes 1-64 bytes at `offset` into the cache: `ok offset=<offset> length=<bytes written>`. Not saved yet. |
+| `app clear` | The whole cache back to zeros: `ok size=1024`. Not saved yet. |
+| `app flush` | Saves the cache to the flash: `ok unsaved=0`. |
+
+The client keeps the area in a cache in memory, loaded from the flash when it starts. `read`, `write` and `clear`
+work on the cache and never touch the flash, so any number of values can be changed without wearing it. `flush` then
+saves them in one go: only the 64-byte blocks that changed, and of those only the ones that differ from what the flash
+holds. **Changes that are not flushed are lost when the client restarts** (also by `restart` and `unpair`).
+
+- `<hex>` is two hexadecimal digits per byte, without spaces (`0A1B2C`); replies use capital letters, both are accepted.
+- Larger ranges are read and written with several commands. A range may start and end anywhere in the area.
+- An area that was never written reads as zeros. `reset` and `unpair` do not touch it.
+- Errors: `bad_value` (length not 1-64, or not hex), `bad_range` (outside the area), `save_failed` (`flush`: the
+  flash could not be written; the changes stay in the cache and the next `flush` tries again).
+- The sketch is told after each `write` and `clear` (`onAppWrite`), so that it can use the new data at once, before
+  it is saved. The sketch may also flush by itself (`appFlush()`).
+- Firmware 0.1.5 and older has no application area and answers `err unknown_command`. Bridges have none either.
+
+```
+@1 app write 0 010203FF
+@1 ok offset=0 length=4
+@2 port 2 app read 0 8
+@2 ok offset=0 length=8 data=010203FF00000000
+@3 app flush
+@3 ok unsaved=0
+```
 
 ## Bridge settings
 

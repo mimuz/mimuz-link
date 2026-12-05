@@ -23,6 +23,7 @@
  - 2026/11/23 : Client model (PKT_LABEL) in the port list, the registry and the SysEx port reply (format version 2)
  - 2026/11/23 : Tell the PC by itself (SysEx port reply) when a port's client connects, leaves or tells its label
  - 2026/11/24 : Chip temperature (internal sensor) in info and the statistics
+ - 2026/11/30 : Idle sleep: approve a client's request and drop what is addressed to it while it sleeps (PKT_POWER)
 
 */
 // mimuz-link: communication part of the bridge (XIAO ESP32-S3)
@@ -271,6 +272,8 @@ struct Port {
   volatile bool active;
   uint8_t mac[6];
   volatile uint32_t lastRxMs;
+  volatile uint32_t sleepMs;    // idle sleep time the client asked for (0 = always listening; see "Idle sleep" in mimuz_link_proto.h)
+  volatile uint32_t lastActMs;  // time of the client's last activity (MIDI or a reply to a relayed command)
   uint8_t rate;
   uint16_t txSeq;
   volatile uint8_t failStreak;  // consecutive delivery failures (reset to 0 when anything arrives)
@@ -297,6 +300,12 @@ struct Port {
   uint32_t minOff;
 };
 static Port ports[NUM_PORTS];
+// Whether the client is taken to be asleep (it then receives nothing, so nothing is sent to it)
+static inline bool portAsleep(const Port &pt) {
+  uint32_t t = pt.sleepMs;
+  return t && millis() - pt.lastActMs >= t - ENM_SLEEP_GUARD_MS;
+}
+static volatile uint32_t txAsleep = 0;  // packets dropped because their client was asleep
 
 static int MLINK_HOT portFind(const uint8_t *mac) {
   for (int i = 0; i < NUM_PORTS; i++)
@@ -350,6 +359,8 @@ static int portAssign(const uint8_t *mac, uint8_t rate) {
     ports[i].txFailCnt = 0;
     ports[i].haveSeq = ports[i].haveOff = false;
     ports[i].lastRxMs = millis();
+    ports[i].sleepMs = 0;
+    ports[i].lastActMs = millis();
     ports[i].active = true;
     evlog("port %d <- " MACSTR_ " (connected)", i + 1, MAC2STR_(mac));
     sxNotifyPort(i);
@@ -616,6 +627,8 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
     ports[i].haveSeq = false;
     ports[i].haveOff = false;  // its clock started again, so the offset to it has changed
     ports[i].txSeq = 0;
+    ports[i].sleepMs = 0;        // idle sleep is asked for again on every connect
+    ports[i].lastActMs = millis();
     ports[i].rxChMask = p.seq;   // the C6 announces its listening channels on every connect
     ports[i].subFlags = p.len;
     reply(src, PKT_CONNECT_OK, i, wifiChannel);
@@ -656,6 +669,7 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
       // The same packet may arrive twice (when the peer missed the ACK and the radio layer resent it)
       if (ports[i].rxPktCnt && p.seq == ports[i].rxPktSeq && p.t_us == ports[i].rxPktTus && cnt == ports[i].rxPktCnt) { rxPktDup++; break; }
       ports[i].rxPktSeq = p.seq; ports[i].rxPktTus = p.t_us; ports[i].rxPktCnt = cnt;
+      ports[i].lastActMs = millis();
       for (uint8_t k = 0; k < cnt; k++) {
         const uint8_t *m = d + ENM_HDR_LEN + 3 * k;
         RxItem it = {{m[0], m[1], m[2]}, midi_len(m[0]), (uint8_t)i, (uint16_t)(p.seq + k), p.aux, rssi, t, p.t_us};
@@ -669,6 +683,7 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
     case PKT_MIDI_RETRY: {  // resend of undelivered Note Offs. Accept only those not yet received
       uint8_t cnt = d[3];
       if (cnt < 1 || cnt > ENM_RETRY_MAX || n < ENM_HDR_LEN + 5 * cnt) break;
+      ports[i].lastActMs = millis();
       bool any = false;
       uint16_t newest = ports[i].rxLastSeq;
       for (uint8_t k = 0; k < cnt; k++) {
@@ -683,6 +698,23 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
         any = true;
       }
       if (any) { ports[i].rxLastSeq = newest; ports[i].rxHaveSeq = true; }
+      break;
+    }
+    case PKT_POWER: {  // idle sleep request: approve it (0 = stay awake)
+      uint32_t ms = (uint32_t)p.aux * 100;
+      if (ms && ms < ENM_SLEEP_MIN_MS) break;
+      ports[i].lastActMs = millis();
+      if (ms != ports[i].sleepMs) evlog("port %d idle sleep: %lu ms", i + 1, (unsigned long)ms);
+      ports[i].sleepMs = ms;
+      reply(src, PKT_POWER_OK, p.aux);
+      break;
+    }
+    case PKT_KEEPALIVE: {  // carries the approved idle sleep time; taken over when it differs (e.g. this bridge restarted)
+      uint32_t ms = (uint32_t)p.aux * 100;
+      if (ms == ports[i].sleepMs || (ms && ms < ENM_SLEEP_MIN_MS)) break;
+      ports[i].lastActMs = millis() - ms;  // a client sends KEEPALIVE only when idle: take it to be asleep until it shows activity
+      ports[i].sleepMs = ms;
+      evlog("port %d idle sleep: %lu ms (from keepalive)", i + 1, (unsigned long)ms);
       break;
     }
     case PKT_SUBSCRIBE:
@@ -737,6 +769,7 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
       break;
     case PKT_CMD_REPLY: {  // reply to a relayed configuration command; printed to serial in loop()
       uint8_t len = d[3];
+      ports[i].lastActMs = millis();
       if (len > ENM_CMD_TEXT_MAX || n < ENM_HDR_LEN + len || relayReplyReady) break;
       {  // accept only the reply to the pending command (discard replies duplicated by resends and stale ones)
         size_t il = strlen(relayId);
@@ -747,7 +780,7 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
       relayReplyReady = true;
       break;
     }
-    default: break;  // KEEPALIVE etc.
+    default: break;
   }
 }
 
@@ -1370,9 +1403,12 @@ static void MLINK_HOT txTask(void *) {
     while (xQueuePeek(txq, &it, 0) == pdTRUE) {
       Port &pt = ports[it.port];
       // Do not send to destinations that have gone or to unresponsive clients (cleared when anything arrives from that client)
-      if (!pt.active || memcmp(pt.mac, it.mac, 6) != 0 || txSkipPeer(pt.failStreak, pt.probeMs, pt.probeGap)) {
+      bool gone = !pt.active || memcmp(pt.mac, it.mac, 6) != 0;
+      bool asleep = !gone && portAsleep(pt);  // a sleeping client receives nothing: drop
+      if (gone || asleep || txSkipPeer(pt.failStreak, pt.probeMs, pt.probeGap)) {
         xQueueReceive(txq, &it, 0);
-        txSkipped++;
+        if (asleep) txAsleep++;
+        else txSkipped++;
         continue;
       }
       PTx &q = ptx[it.port];
@@ -1540,6 +1576,7 @@ static void MLINK_HOT txTaskOld(void *) {
     Port &pt = ports[it.port];
     // Do not send to destinations that have gone (port freed / replaced by another C6)
     if (!pt.active || memcmp(pt.mac, it.mac, 6) != 0) { txSkipped++; continue; }
+    if (portAsleep(pt)) { txAsleep++; continue; }  // a sleeping client receives nothing: drop
     // Do not let pending sends to an unresponsive C6 block sends to other C6 units (cleared when anything arrives from that C6)
     if (txSkipPeer(pt.failStreak, pt.probeMs, pt.probeGap)) { txSkipped++; continue; }
     // Batch pending sends for the same peer into one packet (stop when one for another peer appears)
@@ -1740,7 +1777,7 @@ static void printSurvey() {
 static void channelSwitch(uint8_t ch) {
   if (ch == wifiChannel) return;
   for (int i = 0; i < NUM_PORTS; i++)
-    if (ports[i].active)
+    if (ports[i].active && !portAsleep(ports[i]))  // a sleeping client finds the new channel by searching
       for (int k = 0; k < 2; k++) {
         enm_pkt_t r;
         enm_init(r, PKT_CH_SWITCH);
@@ -1764,8 +1801,9 @@ static void printList(Print &o) {
   }
   for (int i = 0; i < NUM_PORTS; i++) {
     if (ports[i].active)
-      o.printf("  Port %d: " MACSTR_ "  rate=%s  rxCh=0x%04X  last rx %lums ago  %s\n", i + 1, MAC2STR_(ports[i].mac),
-                    enm_rate_name(ports[i].rate), ports[i].rxChMask, (unsigned long)(millis() - ports[i].lastRxMs), ports[i].label);
+      o.printf("  Port %d: " MACSTR_ "  rate=%s  rxCh=0x%04X  last rx %lums ago  idle sleep=%lums%s  %s\n", i + 1, MAC2STR_(ports[i].mac),
+                    enm_rate_name(ports[i].rate), ports[i].rxChMask, (unsigned long)(millis() - ports[i].lastRxMs),
+                    (unsigned long)ports[i].sleepMs, portAsleep(ports[i]) ? " (asleep)" : "", ports[i].label);
     else o.printf("  Port %d: (free)\n", i + 1);
   }
 }
@@ -1803,9 +1841,9 @@ static void printStats(Print &o) {
                 (unsigned long)cbOther, cbLastOtherType, (unsigned long)cbLateMidi, cbLateUs / 1000.0, (unsigned long)txTimeouts);
   o.printf("C6->PC: usbRetry=%lu  ", (unsigned long)usbRetry);
   o.printf("PC->C6: packets=%lu maxBatch=%lu  ", (unsigned long)txPackets, (unsigned long)txBatchMax);
-  o.printf("PC->C6: sent=%lu noMemRetry=%lu macFail=%lu err=%lu skipped=%lu usbWaits=%lu queuePeak=%lu/%d\n", (unsigned long)txSent,
-                (unsigned long)txRetry, (unsigned long)txFail, (unsigned long)txErr, (unsigned long)txSkipped, (unsigned long)txWaits,
-                (unsigned long)txqPeak, TXQ_LEN);
+  o.printf("PC->C6: sent=%lu noMemRetry=%lu macFail=%lu err=%lu skipped=%lu asleep=%lu usbWaits=%lu queuePeak=%lu/%d\n", (unsigned long)txSent,
+                (unsigned long)txRetry, (unsigned long)txFail, (unsigned long)txErr, (unsigned long)txSkipped, (unsigned long)txAsleep,
+                (unsigned long)txWaits, (unsigned long)txqPeak, TXQ_LEN);
   hCb2Usb.print(o, "S3 recvCB->USB write");
   hRel.print(o, "radio 相対遅延(最小=0)");
   TraceData *td = trace;
@@ -1864,7 +1902,7 @@ static void debugDeaf(uint32_t ms) {
 static void clearStats() {
   hCb2Usb.reset();
   rxMidi = seqGap = usbFail = rxqDrop = rejects = 0;
-  txSent = txRetry = txErr = txFail = txSkipped = txWaits = txqPeak = 0; txPackets = 0; txBatchMax = 0; usbRetry = 0;
+  txSent = txRetry = txErr = txFail = txSkipped = txAsleep = txWaits = txqPeak = 0; txPackets = 0; txBatchMax = 0; usbRetry = 0;
   pktFail = 0; offRetried = 0; offRecovered = 0; offGiveUp = 0; retryAccepted = 0; retryDup = 0; rxPktDup = 0; noteOnExpired = 0; busRouted = 0; busDrop = 0;
   rssiSum = 0; rssiN = 0; hRel.reset(); hTxQ.reset(); hTxAir.reset(); twCycles = 0; twPackets = 0; twMaxCycles = 0; hQWake.reset(); hApi.reset(); hSendCb.reset(); hCbWake.reset();
   for (int i = 0; i < NUM_PORTS; i++) ports[i].haveSeq = ports[i].haveOff = false;
@@ -1902,6 +1940,7 @@ static void cmdExec(const Cmd &c, Print &o) {
   if (cmdIs(c, "port")) {  // port <n> <command...> : relay to the client on that port
     if (c.argc < 3 || !cmdUint(c.argv[1], v) || v < 1 || v > NUM_PORTS) { cmdErr(c, o, "usage:port_<1-8>_<command>"); return; }
     if (!ports[v - 1].active) { cmdErr(c, o, "port_not_connected"); return; }
+    if (portAsleep(ports[v - 1])) { cmdErr(c, o, "asleep"); return; }  // it receives nothing until it sends MIDI again
     if (relayId[0]) { cmdErr(c, o, "busy"); return; }
     uint8_t *buf = relayBuf;
     BufPrint bp((char *)buf + ENM_HDR_LEN, ENM_CMD_TEXT_MAX + 1);
@@ -2031,9 +2070,10 @@ static void cmdExec(const Cmd &c, Print &o) {
     int cnt = 0;
     for (int i = 0; i < NUM_PORTS; i++) {
       if (!ports[i].active) continue;
-      o.printf("@%s + port=%d mac=" MACSTR_ " rx_channels=0x%04X phy_rate=%u idle_ms=%lu rssi=%d tx_fail=%lu label=%s name=%s model=%s\n", c.id,
+      o.printf("@%s + port=%d mac=" MACSTR_ " rx_channels=0x%04X phy_rate=%u idle_ms=%lu rssi=%d tx_fail=%lu sleep_ms=%lu asleep=%d label=%s name=%s model=%s\n", c.id,
                i + 1, MAC2STR_(ports[i].mac), ports[i].rxChMask, ports[i].rate, (unsigned long)(millis() - ports[i].lastRxMs), ports[i].rssi,
-               (unsigned long)ports[i].txFailCnt, ports[i].label, ports[i].devName, ports[i].model);
+               (unsigned long)ports[i].txFailCnt, (unsigned long)ports[i].sleepMs, portAsleep(ports[i]) ? 1 : 0, ports[i].label, ports[i].devName,
+               ports[i].model);
       cnt++;
     }
     o.printf("@%s ok count=%d\n", c.id, cnt);
@@ -2045,7 +2085,7 @@ static void cmdExec(const Cmd &c, Print &o) {
     }
     int cnt = 0;
     for (int i = from; i <= to; i++) {
-      if (!ports[i].active) continue;
+      if (!ports[i].active || portAsleep(ports[i])) continue;
       ports[i].labelKnown = false;
       ports[i].labelReqN = 1;
       ports[i].labelReqMs = millis();
@@ -2195,7 +2235,7 @@ static void loop() {
   // after connecting, so this covers a lost packet and clients that connected before this bridge restarted)
   for (int i = 0; i < NUM_PORTS; i++) {
     Port &pt = ports[i];
-    if (!pt.active || pt.labelKnown || pt.labelReqN >= LABEL_REQ_MAX || ms - pt.labelReqMs < LABEL_REQ_GAP_MS) continue;
+    if (!pt.active || pt.labelKnown || pt.labelReqN >= LABEL_REQ_MAX || ms - pt.labelReqMs < LABEL_REQ_GAP_MS || portAsleep(pt)) continue;
     pt.labelReqMs = ms;
     pt.labelReqN++;
     reply(pt.mac, PKT_LABEL_REQ, 0);
