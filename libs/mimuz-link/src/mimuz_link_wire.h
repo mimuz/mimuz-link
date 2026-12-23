@@ -9,6 +9,7 @@
 
  - 2026/12/22 : Split out of mimuz_link_proto.h so that other platforms (Linux) share the same definitions.
                 Plain C99 / C++; no Arduino, ESP-IDF or radio driver headers.
+ - 2026/12/23 : Radio IDs (ENM_RADIO_*): which radio a build uses and which radio a pairing was made on
 
 */
 // mimuz-link: what goes over the air, and the rules both ends follow.
@@ -25,6 +26,15 @@
 #define MIMUZ_LINK_VERSION "0.1.6"
 #define ENM_MAGIC 0xE7
 #define ENM_VERSION 8
+// Radio. The packet format is the same on every radio, but devices on different radios cannot hear each other: a
+// build uses one radio (ESP32: ESP-NOW by default, ta-link with MIMUZ_LINK_TRANSPORT_TALINK; Linux: ta-link only).
+// Settings, pairings included, survive writing another firmware, so each pairing records the radio it was made on;
+// a pairing saved by firmware that did not record it (0.1.6 and earlier) was made on ESP-NOW.
+#define ENM_RADIO_ESPNOW 1
+#define ENM_RADIO_TALINK 2
+static inline const char *enm_radio_name(uint8_t r) {
+  return r == ENM_RADIO_TALINK ? "talink" : r == ENM_RADIO_ESPNOW ? "espnow" : "unknown";
+}
 // Carried messages:
 //   - Channel messages and messages without a channel (real-time messages such as clock, song position, etc.). SysEx is not carried.
 //     Inside a packet every message occupies a 3-byte slot (unused bytes are 0). The actual length is determined by the status byte.

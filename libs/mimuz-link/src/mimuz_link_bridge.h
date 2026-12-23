@@ -26,6 +26,8 @@
  - 2026/11/30 : Idle sleep: approve a client's request and drop what is addressed to it while it sleeps (PKT_POWER)
  - 2026/12/06 : Tell the PC when a client that still holds its port connects again (it restarted, or searched for the
                 bridge): the port shows "not identified yet" until the client tells its label again
+ - 2026/12/23 : Record the radio each registration was made on (via); report the radio of the firmware (radio=) and
+                the registrations made on the other radio (registered_other_radio=)
 
 */
 // mimuz-link: communication part of the bridge (XIAO ESP32-S3)
@@ -213,6 +215,10 @@ struct RegModel {
   char model[ENM_MODEL_MAX + 1];
 };
 static RegModel regModel[REG_MAX];
+// Radio each registration was made on, or last reached on (ENM_RADIO_*; NVS "via"). Registrations saved before it was
+// recorded were made on ESP-NOW. Firmware for the other radio keeps them: a client that reaches this bridge runs the
+// same radio, and its registration is marked again; the others cannot reach it until they run the same radio
+static uint8_t regVia[REG_MAX];
 static uint8_t regCount = 0, regNext = 0;
 static volatile bool regDirty = false;
 
@@ -228,6 +234,7 @@ static void regAdd(const uint8_t *mac) {
   memcpy(regMac[idx], mac, 6);
   memset(&regMeta[idx], 0, sizeof(RegMeta));
   memset(&regModel[idx], 0, sizeof(RegModel));
+  regVia[idx] = MIMUZ_LINK_RADIO;
   regDirty = true;  // saved in loop() (do not write non-volatile memory inside the receive callback)
 }
 static void regLoad() {
@@ -239,11 +246,25 @@ static void regLoad() {
   if (regCount && prefs.getBytesLength("meta") == regCount * sizeof(RegMeta)) prefs.getBytes("meta", regMeta, regCount * sizeof(RegMeta));
   memset(regModel, 0, sizeof(regModel));
   if (regCount && prefs.getBytesLength("model") == regCount * sizeof(RegModel)) prefs.getBytes("model", regModel, regCount * sizeof(RegModel));
+  memset(regVia, ENM_RADIO_ESPNOW, sizeof(regVia));
+  if (regCount && prefs.getBytesLength("via") == (size_t)regCount) prefs.getBytes("via", regVia, regCount);
   for (int i = 0; i < regCount; i++) {  // keep them terminated whatever was stored
     regMeta[i].label[ENM_LABEL_MAX] = 0;
     regMeta[i].name[ENM_DEVNAME_MAX] = 0;
     regModel[i].model[ENM_MODEL_MAX] = 0;
   }
+}
+// A registered client reached this bridge, so it runs this firmware's radio; saved in loop() when it changed
+static void regViaSet(int r) {
+  if (r < 0 || regVia[r] == MIMUZ_LINK_RADIO) return;
+  regVia[r] = MIMUZ_LINK_RADIO;
+  regDirty = true;
+}
+// Registrations made on the other radio (they cannot reach this bridge until they run the same radio)
+static int regOtherRadio() {
+  int n = 0;
+  for (int i = 0; i < regCount; i++) n += regVia[i] != MIMUZ_LINK_RADIO;
+  return n;
 }
 // Remember what a registered client told about itself; saved in loop() when it changed
 static void regSetMeta(const uint8_t *mac, const char *label, const char *name, const char *model) {
@@ -262,10 +283,12 @@ static void regSave() {
     prefs.putBytes("mac", regMac, regCount * 6);
     prefs.putBytes("meta", regMeta, regCount * sizeof(RegMeta));
     prefs.putBytes("model", regModel, regCount * sizeof(RegModel));
+    prefs.putBytes("via", regVia, regCount);
   } else {
     prefs.remove("mac");
     prefs.remove("meta");
     prefs.remove("model");
+    prefs.remove("via");
   }
 }
 
@@ -606,16 +629,21 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
     }
     bool isNew = regFind(src) < 0;
     regAdd(src);
+    regViaSet(regFind(src));  // paired again on this radio
     reply(src, PKT_PAIR_ACK, wifiChannel);
     evlog("%s " MACSTR_ " (rssi %d)", isNew ? "registered" : "already registered", MAC2STR_(src), rssi);
     return;
   }
   if (p.type == PKT_CONNECT) {
-    if (regFind(src) < 0) {
+    int reg = regFind(src);
+    if (reg < 0) {
       reply(src, PKT_REJECT, ENM_REJECT_UNREGISTERED);
       evlog("connect rejected (not registered) " MACSTR_, MAC2STR_(src));
       return;
     }
+    if (regVia[reg] != MIMUZ_LINK_RADIO)
+      evlog("registered on %s, now reached on %s " MACSTR_, enm_radio_name(regVia[reg]), enm_radio_name(MIMUZ_LINK_RADIO), MAC2STR_(src));
+    regViaSet(reg);
     bool again = portFind(src) >= 0;  // it still holds its port: it restarted (or searched for the bridge) in the meantime
     int i = portAssign(src, (uint8_t)p.aux);
     if (i < 0) {
@@ -655,6 +683,7 @@ static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, 
     // If registered, assign a port on the spot (recovery after a bridge restart or a temporary dropout)
     uint8_t reason = ENM_REJECT_UNREGISTERED;
     if (regFind(src) >= 0) {
+      regViaSet(regFind(src));
       i = portAssign(src, ENM_RATE_DEFAULT);  // use the default rate until the next CONNECT or CFG reports it
       reason = ENM_REJECT_FULL;
     }
@@ -1812,7 +1841,8 @@ static void printList(Print &o) {
   o.printf("bridge %s  ch=%d  registered=%d/%d\n", usbProductName, wifiChannel, regCount, REG_MAX);
   for (int i = 0; i < regCount; i++) {
     int pt = portFind(regMac[i]);
-    o.printf("  reg %2d: " MACSTR_ "  %s\n", i + 1, MAC2STR_(regMac[i]), pt >= 0 ? "connected" : "-");
+    o.printf("  reg %2d: " MACSTR_ "  %s%s%s\n", i + 1, MAC2STR_(regMac[i]), pt >= 0 ? "connected" : "-",
+             regVia[i] != MIMUZ_LINK_RADIO ? "  paired on " : "", regVia[i] != MIMUZ_LINK_RADIO ? enm_radio_name(regVia[i]) : "");
   }
   for (int i = 0; i < NUM_PORTS; i++) {
     if (ports[i].active)
@@ -1991,8 +2021,9 @@ static void cmdExec(const Cmd &c, Print &o) {
   } else if (cmdIs(c, "info")) {
     int used = 0;
     for (int i = 0; i < NUM_PORTS; i++) used += ports[i].active;
-    o.printf("@%s ok name=%s kind=bridge fw=%s radio_channel=%u ports_used=%d ports=%d registered=%d", c.id, usbProductName,
-             MIMUZ_LINK_VERSION, wifiChannel, used, NUM_PORTS, regCount);
+    o.printf("@%s ok name=%s kind=bridge fw=%s radio_channel=%u ports_used=%d ports=%d registered=%d registered_other_radio=%d", c.id,
+             usbProductName, MIMUZ_LINK_VERSION, wifiChannel, used, NUM_PORTS, regCount, regOtherRadio());
+    enm_print_radio(o);
     float t = chipTempC();
     if (!isnan(t)) o.printf(" temp_c=%.1f", t);
     o.print("\n");
@@ -2123,8 +2154,8 @@ static void cmdExec(const Cmd &c, Print &o) {
     o.printf("@%s ok asked=%d\n", c.id, cnt);
   } else if (cmdIs(c, "registry")) {  // registered clients, one per line
     for (int i = 0; i < regCount; i++)
-      o.printf("@%s + mac=" MACSTR_ " port=%d label=%s name=%s model=%s\n", c.id, MAC2STR_(regMac[i]), portFind(regMac[i]) + 1, regMeta[i].label,
-               regMeta[i].name, regModel[i].model);
+      o.printf("@%s + mac=" MACSTR_ " port=%d via=%s label=%s name=%s model=%s\n", c.id, MAC2STR_(regMac[i]), portFind(regMac[i]) + 1,
+               enm_radio_name(regVia[i]), regMeta[i].label, regMeta[i].name, regModel[i].model);
     o.printf("@%s ok count=%d\n", c.id, regCount);
   } else if (cmdIs(c, "unregister")) {  // unregister <mac|all>
     uint8_t mac[6];
@@ -2140,6 +2171,7 @@ static void cmdExec(const Cmd &c, Print &o) {
       memmove(regMac[r], regMac[r + 1], (regCount - r - 1) * 6);
       memmove(&regMeta[r], &regMeta[r + 1], (regCount - r - 1) * sizeof(RegMeta));
       memmove(&regModel[r], &regModel[r + 1], (regCount - r - 1) * sizeof(RegModel));
+      memmove(&regVia[r], &regVia[r + 1], regCount - r - 1);
       regCount--;
       if (regNext > regCount) regNext = 0;
       regSave();

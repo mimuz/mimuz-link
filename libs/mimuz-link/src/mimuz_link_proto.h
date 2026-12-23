@@ -16,6 +16,7 @@
  - 2026/11/30 : Idle sleep for clients that mostly send (PKT_POWER, PKT_POWER_OK)
  - 2026/12/20 : Experimental radio backend chosen at build time (MIMUZ_LINK_TRANSPORT_TALINK, mimuz_link_tl.h)
  - 2026/12/22 : Packet format and protocol constants moved to mimuz_link_wire.h (platform-free, shared with Linux)
+ - 2026/12/23 : The radio of this build (MIMUZ_LINK_RADIO) and its versions in "info" (enm_print_radio)
 
 */
 // mimuz-link: ESP32 part of the protocol definitions (shared by client and bridge)
@@ -48,6 +49,22 @@
 #include <esp_private/wifi_os_adapter.h>
 #include "mimuz_link_wire.h"  // packet format and protocol constants (platform-free)
 #include "mimuz_link_tl.h"  // experimental radio backend (only with MIMUZ_LINK_TRANSPORT_TALINK)
+
+// The radio this firmware was built for (ENM_RADIO_*). It does not change at run time: a client that fell back to
+// BLE-MIDI still reports it
+#if defined(MIMUZ_LINK_TRANSPORT_TALINK)
+#define MIMUZ_LINK_RADIO ENM_RADIO_TALINK
+#else
+#define MIMUZ_LINK_RADIO ENM_RADIO_ESPNOW
+#endif
+// "info" fields about the radio: radio=<espnow|talink>, and with ta-link the versions of the ta-link implementation,
+// of the specification it implements and of its wire format
+static inline void enm_print_radio(Print &o) {
+  o.printf(" radio=%s", enm_radio_name(MIMUZ_LINK_RADIO));
+#if defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  o.printf(" talink=%s talink_spec=%s talink_wire=%d", TL_LIB_VERSION, TL_SPEC_VERSION, TL_VERSION);
+#endif
+}
 
 // Trial (2026-12-23, for measuring the delay of ESP-NOW's own encryption): MLINK_ESPNOW_ENCRYPT encrypts every unicast
 // peer with a fixed test key (LMK; the PMK stays the ESP-NOW default). Broadcasts cannot be encrypted in ESP-NOW and stay clear.

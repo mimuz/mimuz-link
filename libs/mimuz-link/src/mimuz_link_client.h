@@ -18,6 +18,8 @@
  - 2026/11/27 : A config command puts off the restart of a client waiting on BLE (it is being set up over the serial port)
  - 2026/11/30 : Idle sleep: stop listening after a time without sending, when the sketch asks for it (setIdleSleep)
  - 2026/12/05 : Host awake: an application may keep the client awake for a while, when the sketch allows it
+ - 2026/12/23 : Report the radio of the firmware (radio=) and the radio the saved bridge was paired on (paired_via=);
+                explain a bridge that does not answer because it was paired on the other radio
                 (allowHostAwake, the "awake" config command, awake_max_ms in info)
 
 */
@@ -585,20 +587,41 @@ static void espnowStop() {
   paired = false;
 }
 
+// The radio the saved bridge was paired on (ENM_RADIO_*; "bvia"). Pairings saved before it was recorded were made on
+// ESP-NOW. Firmware for the other radio keeps the pairing: it works again as soon as the bridge runs the same radio,
+// and until then the client says why it cannot reach the bridge
+static uint8_t bridgeVia = 0;
 static bool bridgeLoad() {
   bridgeCh = prefs.getUChar("bch", 0);
+  bridgeVia = prefs.getUChar("bvia", ENM_RADIO_ESPNOW);
   return bridgeCh >= 1 && bridgeCh <= 13 && prefs.getBytes("bmac", peerMac, 6) == 6;
 }
 static void bridgeSave(const uint8_t *mac, uint8_t ch) {
   prefs.putBytes("bmac", mac, 6);
   prefs.putUChar("bch", ch);
+  prefs.putUChar("bvia", MIMUZ_LINK_RADIO);
   memcpy(peerMac, mac, 6);
   bridgeCh = ch;
+  bridgeVia = MIMUZ_LINK_RADIO;
+}
+// The bridge answered on this firmware's radio: it runs the same radio now
+static void bridgeViaSet() {
+  if (bridgeVia == MIMUZ_LINK_RADIO) return;
+  prefs.putUChar("bvia", MIMUZ_LINK_RADIO);
+  bridgeVia = MIMUZ_LINK_RADIO;
 }
 static void bridgeForget() {
   prefs.remove("bmac");
   prefs.remove("bch");
+  prefs.remove("bvia");
   bridgeCh = 0;
+  bridgeVia = 0;
+}
+// Explain a bridge that does not answer when it was paired on the other radio
+static void bridgeViaHint() {
+  if (!bridgeVia || bridgeVia == MIMUZ_LINK_RADIO) return;
+  Serial.printf("the saved bridge was paired on %s; this firmware uses %s. Write %s firmware to the bridge too, or pair "
+                "again (unpair)\n", enm_radio_name(bridgeVia), enm_radio_name(MIMUZ_LINK_RADIO), enm_radio_name(MIMUZ_LINK_RADIO));
 }
 
 // Wait for a reply. Returns the type if type1 or type2 arrives, 0 on timeout
@@ -720,6 +743,7 @@ static int bridgeConnect() {
 static Mode decideTransport(bool repair) {
   espnowInit();
   Serial.printf("MAC=%s\n", WiFi.macAddress().c_str());
+  Serial.printf("mimuz-link %s radio=%s\n", MIMUZ_LINK_VERSION, enm_radio_name(MIMUZ_LINK_RADIO));
   bool have = bridgeLoad();
   if (repair && have) {
     Serial.println("re-pair requested: registration erased");
@@ -732,7 +756,10 @@ static Mode decideTransport(bool repair) {
       if (!have) break;
     }
     int r = bridgeConnect();
-    if (r == 1) return MODE_ESPNOW;
+    if (r == 1) {
+      bridgeViaSet();
+      return MODE_ESPNOW;
+    }
     if (r == -ENM_REJECT_UNREGISTERED) {  // the bridge has lost the registration -> erase ours too and pair again from the start
       Serial.println("bridge says: not registered -> registration erased");
       bridgeForget();
@@ -740,6 +767,7 @@ static Mode decideTransport(bool repair) {
       continue;
     }
     Serial.println(r == -ENM_REJECT_FULL ? "bridge says: no free port" : "bridge does not answer");
+    if (r != -ENM_REJECT_FULL) bridgeViaHint();
     break;
   }
   Serial.println("-> BLE-MIDI");
@@ -1297,9 +1325,12 @@ static void cmdPrintSettings(Print &o) {
 }
 static void cmdExec(const Cmd &c, Print &o) {
   if (cmdIs(c, "info")) {
-    o.printf("@%s ok name=%s kind=client model=%s fw=%s transport=%s connected=%d port=%d radio_channel=%u bridge=%02X:%02X:%02X:%02X:%02X:%02X awake_max_ms=%lu label=%s\n", c.id,
+    o.printf("@%s ok name=%s kind=client model=%s fw=%s transport=%s connected=%d port=%d radio_channel=%u bridge=%02X:%02X:%02X:%02X:%02X:%02X awake_max_ms=%lu", c.id,
              devName, devModel, MIMUZ_LINK_VERSION, mode == MODE_ESPNOW ? (strcmp(MLINK_TRANSPORT_NAME, "esp-now") ? "talink" : "espnow") : "ble", (int)isConnected(), myPort + 1, bridgeCh, peerMac[0],
-             peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5], (unsigned long)awakeMaxMs, label);
+             peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5], (unsigned long)awakeMaxMs);
+    enm_print_radio(o);
+    if (bridgeCh) o.printf(" paired_via=%s", enm_radio_name(bridgeVia));
+    o.printf(" label=%s\n", label);
   } else if (cmdIs(c, "get")) {
     if (c.argc == 1) {
       o.printf("@%s ok", c.id);
