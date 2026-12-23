@@ -7,13 +7,18 @@
 #
 #  - 2026/12/22 : Start Writing
 #  - 2026/12/23 : Moved into the mimuz-link repository; ta-link from the submodule third_party/ta-link
+#  - 2026/12/23 : make install / uninstall (programs and systemd units, see docs/linux.md)
 #
 # Uses the ta-link core and Linux HAL (TALINK, default: the submodule; run "git submodule update --init" first) and the
 # mimuz-link packet format (libs/mimuz-link/src/mimuz_link_wire.h). Build on Linux:
 #   make          build/mlink-port, build/mlink-bridge, build/test-seqmidi
 #   make test     ALSA sequencer round trip (no radio)
 #   make clean
+#   sudo make install     programs into $(PREFIX)/bin, systemd units mlink-bridge@.service and mlink-port@.service
+#   sudo make uninstall   (the state in /var/lib/mimuz-link is kept)
 TALINK ?= ../third_party/ta-link
+PREFIX ?= /usr/local
+UNITDIR ?= /etc/systemd/system
 WIRE = ../libs/mimuz-link/src
 CC ?= cc
 CFLAGS ?= -O2 -g
@@ -42,4 +47,20 @@ test: build/test-seqmidi
 clean:
 	rm -rf build
 
-.PHONY: all test clean
+install: build/mlink-port build/mlink-bridge
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(UNITDIR) $(DESTDIR)$(PREFIX)/share/doc/mimuz-link
+	install -m 755 build/mlink-bridge build/mlink-port $(DESTDIR)$(PREFIX)/bin/
+	sed 's|/usr/local/bin|$(PREFIX)/bin|' systemd/mlink-bridge@.service > $(DESTDIR)$(UNITDIR)/mlink-bridge@.service
+	sed 's|/usr/local/bin|$(PREFIX)/bin|' systemd/mlink-port@.service > $(DESTDIR)$(UNITDIR)/mlink-port@.service
+	install -m 644 ../LICENSE $(DESTDIR)$(PREFIX)/share/doc/mimuz-link/LICENSE
+	install -m 644 $(TALINK)/LICENSE $(DESTDIR)$(PREFIX)/share/doc/mimuz-link/LICENSE-ta-link
+	install -m 644 $(TALINK)/NOTICE $(DESTDIR)$(PREFIX)/share/doc/mimuz-link/NOTICE-ta-link
+	if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/mlink-bridge $(DESTDIR)$(PREFIX)/bin/mlink-port
+	rm -f $(DESTDIR)$(UNITDIR)/mlink-bridge@.service $(DESTDIR)$(UNITDIR)/mlink-port@.service
+	rm -rf $(DESTDIR)$(PREFIX)/share/doc/mimuz-link
+	if [ -z "$(DESTDIR)" ]; then systemctl daemon-reload; fi
+
+.PHONY: all test clean install uninstall

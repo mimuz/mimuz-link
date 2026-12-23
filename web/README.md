@@ -2,7 +2,7 @@
 
 The web site of mimuz-link, served from this folder. Its pages, in the order of the menu:
 
-- **Overview**, **Tutorial** (quick start, a new client device) and **API reference**: the Markdown files of `../docs/`
+- **Overview**, **Tutorial** (quick start, a new client device, Linux) and **API reference**: the Markdown files of `../docs/`
   shown as HTML (see [Documents](#documents)).
 - **Console**: a maintenance page for the bridges and clients attached to the PC over USB (below).
 - **Firmware uploader**: writes the bridge and client firmware (see [Firmware uploader](#firmware-uploader)).

@@ -231,3 +231,6 @@ Example: `F0 7D 4D 4C 41 02 01 02 1D "mi:muz:conESP32C6-j3f5__w9GK0" 02 "N1" 04 
   between operating systems.
 - Web pages and Node.js programs do not need to handle these messages themselves: the [web driver](js-driver.md)
   does.
+- The Linux bridge (`mlink-bridge`, see [Linux](linux.md)) answers the same messages on its ALSA sequencer ports
+  (`mi:muz:bridgeLinux-<unique ID> 1` to `8`), from the start (it does not survey channels). Its `info` adds
+  `platform=linux`; `survey` and `resurvey` reply `err not_supported`.

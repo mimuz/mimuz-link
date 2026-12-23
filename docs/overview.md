@@ -23,6 +23,7 @@ PC ~~ BLE-MIDI ~~ client (when no bridge is found)
 |---|---|
 | [Tutorial 1: Quick start](tutorial-quick-start.md) | Write the firmware from the browser, pair a client with a bridge, and send and receive MIDI messages. |
 | [Tutorial 2: A new client device](tutorial-new-client.md) | Make a device of your own, step by step: the sketch, building, pairing, and a driver for web pages. |
+| [Linux](linux.md) | Install the Linux bridge and client with a USB Wi-Fi adapter (ta-link), run them as services, and use them from MIDI programs and web pages. |
 | [API reference](README.md) | The [web driver](js-driver.md), the [Arduino library](arduino-library.md), and the [config commands and SysEx](config-commands.md). |
 | [Console](../web/README.md) | Set up the bridges and their clients in the browser: clients, labels, radio channel, diagnostics. |
 | [Firmware uploader](../web/README.md#firmware-uploader) | Write the bridge and client firmware from the browser. |

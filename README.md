@@ -142,7 +142,7 @@ ta-link library (`third_party/ta-link/arduino/ta_link`) has to be installed next
 - Every device tells its radio: `info` reports `radio=espnow|talink` (with ta-link also `talink=`, `talink_spec=` and
   `talink_wire=`), a client `paired_via=`, a bridge `registered_other_radio=`; `registry` reports `via=` for each
   registration. The firmware manifests record `"radio"`, and the firmware page can check a device before writing.
-- Linux (`linux/`) runs ta-link only. It works with ESP32 devices built for ta-link; see [linux/README.md](linux/README.md).
+- Linux (`linux/`) runs ta-link only. It works with ESP32 devices built for ta-link. Install and use: [docs/linux.md](docs/linux.md) ([日本語](docs/ja/linux.md)); the programs: [linux/README.md](linux/README.md).
 - Measured on one setup (one bridge and three clients nearby, application ping round trip): the median was about the
   same as ESP-NOW (1.58 ms against 1.59 ms), the 95th percentile a little lower (2.06-2.12 ms against 2.19-2.30 ms).
 

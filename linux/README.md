@@ -1,11 +1,11 @@
 # mimuz-link on Linux
 
-mimuz-link for Linux, on [ta-link](https://github.com/tadfmac/ta-link) with a USB Wi-Fi adapter. Linux runs ta-link only: it works with ESP32 devices whose firmware is built for ta-link (see [Radios](../README.md#radios-esp-now-and-ta-link)), not with ESP-NOW firmware.
+mimuz-link for Linux, on [ta-link](https://github.com/tadfmac/ta-link) with a USB Wi-Fi adapter. **Installing it, running it as a service and pairing: [docs/linux.md](../docs/linux.md)** ([日本語](../docs/ja/linux.md)). This page is about the programs themselves. Linux runs ta-link only: it works with ESP32 devices whose firmware is built for ta-link (see [Radios](../README.md#radios-esp-now-and-ta-link)), not with ESP-NOW firmware.
 
 | Program | Role | MIDI on Linux |
 |---|---|---|
 | `mlink-port` | Client, like the ESP32-C6 client: pairs with a bridge and connects to it | One ALSA sequencer port, "mimuz-link" |
-| `mlink-bridge` | Bridge, like the ESP32-S3 bridge: accepts up to 8 clients (ESP32 clients or `mlink-port`) | Eight ALSA sequencer ports, "mimuz-link bridge" Port 1-8 (the bridge's USB-MIDI ports 1-8) |
+| `mlink-bridge` | Bridge, like the ESP32-S3 bridge: accepts up to 8 clients (ESP32 clients or `mlink-port`) | One ALSA client "mi:muz:bridgeLinux-&lt;unique ID&gt;" with eight ports "mi:muz:bridgeLinux-&lt;unique ID&gt; 1" to "8" (the bridge's USB-MIDI ports 1-8), with the client's label added |
 
 Both follow the same rules as the ESP32 library and share its packet format (`libs/mimuz-link/src/mimuz_link_wire.h`). ALSA is used through the kernel interface (`/dev/snd/seq`) directly, so no development package is needed. Status: experimental.
 
@@ -22,6 +22,7 @@ git submodule update --init      # ta-link (third_party/ta-link)
 cd linux
 make                             # build/mlink-port, build/mlink-bridge, build/test-seqmidi
 make test                        # ALSA sequencer round trip (no radio)
+sudo make install                # optional: /usr/local/bin and the systemd units (systemd/), see docs/linux.md
 ```
 
 ## mlink-port (client)
@@ -33,30 +34,31 @@ aconnect -l                                                    # the "mimuz-link
 ```
 
 - The bridge must run ta-link firmware (or be `mlink-bridge`). Pairing needs a strong signal (as on ESP32), so hold the adapter close to the bridge.
-- State (bridge MAC address, channel, label, `radio=talink`): `/var/lib/mimuz-link/port-<if>.conf` (`--state FILE`).
+- State (bridge MAC address, channel, label, receive channels, Note On age, `radio=talink`): `/var/lib/mimuz-link/port-<if>.conf` (`--state FILE`); the application area in `<state file>.app`.
+- Config commands relayed by the bridge (`port <n> …`): `info`, `get`, `set` (`rx_channels`, `noteon_max_age_ms`, `label`), `reset`, `unpair` (it then exits with status 1), `awake` (`awake_max_ms=0`: it never sleeps), `stat`, `app …` (1024 bytes, as on the ESP32 client).
 - Run `./build/mlink-port` without arguments for all options.
 
 ## mlink-bridge (bridge)
 
 ```sh
 sudo ./build/mlink-bridge wlan1 --setup --ch 13 -v
-echo ports > /var/lib/mimuz-link/bridge-wlan1.ctl    # a command; the result is printed in the log
+echo ports > /var/lib/mimuz-link/bridge-wlan1.ctl    # a command; the reply is printed in the log
 ```
 
 - The same as the ESP32 bridge:
   - pairing (registration) only with a strong signal;
-  - connection and port assignment (the same client gets the same port);
+  - connection and port assignment (the lowest free port; a client that comes back while it still holds its port keeps it);
   - batching, Note Off resend, and dropping late Note On;
   - delivery between clients by MIDI channel;
   - labels (shown in the ALSA port names);
+  - SysEx from MIDI programs ("SysEx over USB-MIDI" in [config-commands.md](../docs/config-commands.md)): port and bridge inquiries, config commands, and the port notices when a client connects, leaves or tells its label, so the web driver and the console work with it as with the ESP32 bridge;
+  - relaying config commands to clients (`port <n> …`);
   - idle sleep;
   - channel moves (`switch_channel`).
-- Commands (through the FIFO, `--ctl PATH`): `ports`, `registry`, `unregister <MAC|all>`, `switch_channel <1-13>`, `label_request [<port>|all]`, `stats`.
-- State (channel, registrations, `radio=talink`): `/var/lib/mimuz-link/bridge-<if>.conf` (`--state FILE`).
-- Not done yet:
+- Commands, through the FIFO (`--ctl PATH`; `<command>` or `@<id> <command>`) or SysEx: `info`, `get`, `set noteon_max_age_ms`, `ports`, `registry`, `unregister <MAC|all>`, `port <n> <command>`, `switch_channel <1-13>`, `label_request [<port>|all]`, `stats` (Linux only). `survey` and `resurvey`: `err not_supported`.
+- State (channel, Note On age, registrations, `radio=talink`): `/var/lib/mimuz-link/bridge-<if>.conf` (`--state FILE`).
+- Not done:
   - choosing the channel by measuring at start (it uses `--ch`, else the saved channel, else 13);
-  - relaying config commands to clients;
-  - SysEx queries;
   - a PHY rate per client.
 
 ## Notes

@@ -1,0 +1,20 @@
+# mimuz-link client on Linux (mlink-port) for one USB Wi-Fi adapter: systemctl enable --now mlink-port@wlan1
+# Pair it first (sudo mlink-port wlan1 --setup --pair --label <name>, close to the bridge).
+# Options: MLINK_PORT_OPTS in /etc/mimuz-link/port-<adapter>.env (e.g. MLINK_PORT_OPTS="--listen ffff")
+# Exit status 1 = not registered with the bridge (or unpaired): not restarted; pair again.
+# Programmed by Claude Code
+[Unit]
+Description=mimuz-link client on %i
+After=sound.target network.target NetworkManager.service
+Wants=sound.target
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/mimuz-link/port-%i.env
+ExecStart=/usr/local/bin/mlink-port %i --setup $MLINK_PORT_OPTS
+Restart=on-failure
+RestartSec=3
+RestartPreventExitStatus=1
+
+[Install]
+WantedBy=multi-user.target

@@ -11,6 +11,7 @@
  - 2026/11/24 : Syntax highlighting of the code examples (highlight.js)
  - 2026/11/24 : Three pages of Markdown: Overview, Tutorial and API reference
  - 2026/11/25 : English / Japanese for the Overview and the Tutorial (docs/ja/)
+ - 2026/12/23 : Tutorial 3: Linux (docs/linux.md)
 
 */
 // Shows the Markdown files of the repository's docs/ folder (served by app.mjs at /docs/), so that the pages read
@@ -46,7 +47,7 @@ const SETS = {
   overview: { title: 'Overview', files: [['overview.md', 'Overview']] },
   tutorial: {
     title: 'Tutorial',
-    files: [['tutorial-quick-start.md', '1. Quick start'], ['tutorial-new-client.md', '2. A new client device']],
+    files: [['tutorial-quick-start.md', '1. Quick start'], ['tutorial-new-client.md', '2. A new client device'], ['linux.md', '3. Linux']],
   },
   docs: {
     title: 'API reference',
@@ -59,12 +60,13 @@ const SETS = {
   },
 };
 // The files that are also in Japanese, and the words of the page around them
-const JA_FILES = new Set(['overview.md', 'tutorial-quick-start.md', 'tutorial-new-client.md']);
+const JA_FILES = new Set(['overview.md', 'tutorial-quick-start.md', 'tutorial-new-client.md', 'linux.md']);
 const JA_WORDS = {
   overview: '概要',
   tutorial: 'チュートリアル',
   'tutorial-quick-start.md': '1. クイックスタート',
   'tutorial-new-client.md': '2. 新規デバイスの作成',
+  'linux.md': '3. Linux での使い方',
 };
 const LANG_KEY = 'mimuz-link.lang';
 // Repository files that stand for the pages of this site that are not Markdown

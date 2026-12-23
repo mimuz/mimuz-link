@@ -30,6 +30,7 @@ PC ~~ BLE-MIDI ~~ クライアント（ブリッジが見つからないとき�
 |---|---|
 | [チュートリアル 1：クイックスタート](tutorial-quick-start.md) | ESP32に最低限のソフトウエアを書き込んでmimuz-linkを体験する方法を解説します。|
 | [チュートリアル 2：新規デバイスの作成](tutorial-new-client.md) | mimuz-linkに対応したデバイスを新たに作成する方法を解説します。 |
+| [Linux での使い方](linux.md) | USB の Wi-Fi アダプター（ta-link）で Linux のブリッジとクライアントを入れ、サービスとして動かし、MIDI のプログラムやウェブのページから使う方法を解説します。 |
 | [API リファレンス](../README.md)（英語） | [Web ドライバー](../js-driver.md)、[Arduino ライブラリ](../arduino-library.md)、[設定コマンドと SysEx](../config-commands.md)。 |
 | [コンソール](../../web/README.md)（英語） | ブリッジとクライアントの設定や状態確認をブラウザーから実施するためのコンソールです。|
 | [ファームウェアアップローダー](../../web/README.md#firmware-uploader)（英語） | ブリッジとクライアントのファームウェアを、ブラウザーから書き込みます。 |

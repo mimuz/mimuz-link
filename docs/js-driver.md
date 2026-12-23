@@ -56,8 +56,8 @@ link.addEventListener('change', () => console.log(link.bridges, link.clients));
 
 | Term | Meaning |
 |---|---|
-| bridge | A XIAO ESP32-S3 plugged into the PC. It appears as one USB-MIDI device with 8 ports, named `mi:muz:bridgeESPS3-<unique ID> Port 1` … `Port 8` (the exact port names depend on the operating system). |
-| client | A XIAO ESP32-C6 device (controller, sound module, …). It is reached through a bridge over ESP-NOW (`via: 'espnow'`), or directly as a BLE-MIDI device when no bridge is reachable (`via: 'ble'`). |
+| bridge | A XIAO ESP32-S3 plugged into the PC. It appears as one USB-MIDI device with 8 ports, named `mi:muz:bridgeESPS3-<unique ID> Port 1` … `Port 8` (the exact port names depend on the operating system). The Linux bridge (`mlink-bridge`, see [Linux](linux.md)) is found the same way, by `mi:muz:bridgeLinux-<unique ID>` in its ALSA port names, and answers the same SysEx. |
+| client | A XIAO ESP32-C6 device (controller, sound module, …). It is reached through a bridge (`via: 'espnow'`; the value is the same whatever the radio, ESP-NOW or ta-link, and for the Linux bridge), or directly as a BLE-MIDI device when no bridge is reachable (`via: 'ble'`). |
 | port | The bridge port (1-8) a client is on. A client gets the lowest free port when it connects, so the port of a device can change from one connection to the next. Applications should not keep port numbers. |
 | device name | `mi:muz:conESP32C6-<unique ID>`: unique per device and fixed. Use it to pick one particular device. |
 | label | A name the user gives a client (up to 30 of `A-Z a-z 0-9 - _ .`), saved on the client. Several clients may share one on purpose. |
@@ -265,7 +265,7 @@ One bridge on USB-MIDI. Get bridges from `link.bridges` (or `client.bridge`).
 
 | Member | Description |
 |---|---|
-| `key` | `mi:muz:bridgeESPS3-<unique ID>`, as in its MIDI port names. |
+| `key` | `mi:muz:bridgeESPS3-<unique ID>` (or `mi:muz:bridgeLinux-<unique ID>`), as in its MIDI port names. |
 | `name` | Its device name once it has answered, `key` before. |
 | `ready` | `true` once it has answered. A bridge does not answer for about 12 s after it starts (radio channel survey). |
 | `info` | `{ name, fw, channel, portsUsed, ports, format }` once it has answered, otherwise `null`. `channel`: radio channel; `format`: SysEx format version (2 from firmware 0.1.3). |
@@ -356,7 +356,8 @@ import MimuzLink, { MimuzDevice, Client, ClientRef, SerialClient, Bridge, parseF
 | `Client`, `ClientRef`, `Bridge` | The classes above (for `instanceof`; they are created by the link). |
 | `SerialClient` | A client on its own USB serial port, see [SerialClient](#serialclient). |
 | `parseFields(text)` | `'a=1 b=x'` → `{ a: 1, b: 'x' }`, as used for command results. |
-| `NAME_PREFIX` | `{ bridge: 'mi:muz:bridgeESPS3-', client: 'mi:muz:conESP32C6-' }` |
+| `NAME_PREFIX` | `{ bridge: 'mi:muz:bridgeESPS3-', bridgeLinux: 'mi:muz:bridgeLinux-', client: 'mi:muz:conESP32C6-' }` |
+| `BRIDGE_PREFIXES` | `[NAME_PREFIX.bridge, NAME_PREFIX.bridgeLinux]`: the names the driver looks for to find bridges. |
 | `UID_LEN` | `11`, the length of the unique ID in device names. |
 | `NUM_PORTS` | `8`, ports per bridge. |
 | `APP_SIZE`, `APP_CHUNK` | `1024`, the bytes in a client's [application area](#application-area); `64`, the bytes one command carries. |
