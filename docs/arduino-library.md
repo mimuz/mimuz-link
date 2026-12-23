@@ -309,8 +309,10 @@ Define before the include, or with arduino-cli `--build-property "compiler.cpp.e
 | `MIMUZ_LINK_NO_IRAM` | both | Place the hot paths in flash instead of internal RAM (slower; for comparison). |
 | `MIMUZ_BRIDGE_NAME_PREFIX` | bridge | USB device name prefix (default `"mi:muz:bridgeESPS3"`). Applications find bridges by this name. |
 | `MIMUZ_BRIDGE_USB_PID` | bridge | USB product ID (default `0x8057`, experimental). |
+| `MIMUZ_LINK_TRANSPORT_TALINK` | both | Use ta-link instead of ESP-NOW (experimental). Needs the ta-link Arduino library (`third_party/ta-link/arduino/ta_link`, e.g. `--libraries third_party/ta-link/arduino`). Devices on different radios cannot hear each other; see [Radios](../README.md#radios-esp-now-and-ta-link). |
 
 `MIMUZ_LINK_VERSION` (in `mimuz_link_wire.h`) holds the library version, e.g. `"0.1.3"`.
+`MIMUZ_LINK_RADIO` is the radio of the build (`ENM_RADIO_ESPNOW` or `ENM_RADIO_TALINK`; `enm_radio_name()` gives `"espnow"` or `"talink"`).
 
 ## Board settings
 

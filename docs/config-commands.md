@@ -73,12 +73,15 @@ answer within 1.5 s).
 | `kind` | `client` |
 | `model` | Model, set by its firmware (empty if not given) |
 | `fw` | Firmware (library) version |
-| `transport` | `espnow` or `ble` |
+| `transport` | The link in use now: `espnow`, `talink` or `ble` (the BLE-MIDI fallback) |
 | `connected` | 1 = connected to the bridge or a BLE host |
 | `port` | Bridge port 1-8 (0 = none) |
 | `radio_channel` | Radio channel |
 | `bridge` | MAC address of its bridge |
 | `awake_max_ms` | The longest the PC may keep it awake at a time with `awake` (0 = not allowed). Left out by older firmware. |
+| `radio` | Radio the firmware was built for: `espnow` or `talink` (see [Radios](../README.md#radios-esp-now-and-ta-link)). Left out by 0.1.6 and earlier (ESP-NOW). |
+| `talink`, `talink_spec`, `talink_wire` | ta-link firmware only: version of the ta-link implementation, of the specification it implements, and of its wire format |
+| `paired_via` | Radio the saved bridge was paired on (only when a bridge is saved). If it differs from `radio`, the bridge cannot be reached until both run the same radio. |
 | `label` | Label |
 
 `info` of a bridge:
@@ -91,6 +94,9 @@ answer within 1.5 s).
 | `radio_channel` | Radio channel in use |
 | `ports_used`, `ports` | Ports with a client, ports in all (8) |
 | `registered` | Registered clients |
+| `registered_other_radio` | Registered clients paired on the other radio: they cannot reach this bridge until they run the same radio |
+| `radio` | Radio the firmware was built for: `espnow` or `talink` (see [Radios](../README.md#radios-esp-now-and-ta-link)). Left out by 0.1.6 and earlier (ESP-NOW). |
+| `talink`, `talink_spec`, `talink_wire` | ta-link firmware only: version of the ta-link implementation, of the specification it implements, and of its wire format |
 | `temp_c` | Chip temperature in °C (the S3's internal sensor: the die, not the air; about 65-77 °C under load on the test bridge). Left out when the sensor cannot be read. |
 
 ## Client settings
@@ -176,7 +182,7 @@ holds. **Changes that are not flushed are lost when the client restarts** (also 
 | Command | Reply |
 |---|---|
 | `ports` | One `+` line per connected client, then `ok count=<n>`. Fields: `port` (1-8), `mac`, `rx_channels`, `phy_rate`, `idle_ms` (since it was last heard), `rssi` (dBm), `tx_fail` (packets not delivered even after the radio's retries, since it last connected), `label`, `name`, `model` (the last two are told by an ESP-NOW client to its bridge only). |
-| `registry` | One `+` line per registered client: `mac`, `port` (0 = not connected), and the last `label`, `name`, `model` it told (kept with the registration). Then `ok count=<n>`. |
+| `registry` | One `+` line per registered client: `mac`, `port` (0 = not connected), `via` (the radio it was paired on or last reached on: `espnow` or `talink`), and the last `label`, `name`, `model` it told (kept with the registration). Then `ok count=<n>`. |
 | `unregister <MAC\|all>` | Removes a registration (a connected client is dropped). `ok registered=<n>`. |
 | `label_request [<port>\|all]` | Asks clients to tell their label again (the bridge also asks by itself when a label has not arrived 2 s after a connect, up to 5 times). `ok asked=<n>`. |
 | `survey` | The last radio channel survey: one `+` line per channel (`ch`, `busy` and `peak` in %, `score`; lower = freer), then `ok radio_channel=<n>`. |

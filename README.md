@@ -1,6 +1,6 @@
 # mimuz-link
 
-A wireless MIDI connection environment that supports ESP-NOW and BLE-MIDI.
+A wireless MIDI connection environment that supports ESP-NOW and BLE-MIDI, and (experimental) ta-link.
 
 Clients (XIAO ESP32-C6, used as controllers or sound modules) connect over ESP-NOW to a bridge (XIAO ESP32-S3, a USB-MIDI dongle plugged into the PC). The PC sees the bridge as a USB-MIDI device with 8 ports. When no bridge is found, a client connects to the PC directly as a BLE-MIDI device.
 
@@ -8,6 +8,8 @@ Clients (XIAO ESP32-C6, used as controllers or sound modules) connect over ESP-N
 - Multiple devices: up to 8 clients can be connected to one bridge at the same time. Messages can also be delivered between clients, per MIDI channel.
 - Delivery: Note Off messages are resent if they are not delivered. Note On messages that have waited too long are dropped.
 - Configuration: one-line commands over USB serial. Settings are stored in non-volatile memory.
+- Radio: ESP-NOW by default. The firmware can also be built for [ta-link](https://github.com/tadfmac/ta-link), an open
+  transport that runs on ESP32 and on Linux with a USB Wi-Fi adapter; see [Radios](#radios-esp-now-and-ta-link).
 
 Documentation: [Overview](docs/overview.md) · Tutorial: [1. Quick start](docs/tutorial-quick-start.md),
 [2. A new client device](docs/tutorial-new-client.md) · [API reference](docs/README.md). The same pages are shown on
@@ -43,6 +45,8 @@ examples/
   pc/                          PC-side measurement and config tools (Python)
   pc/web/                      viewer for checking the feel by ear and eye (Web MIDI)
   node/                        the web driver on Node.js (monitor.mjs: bridges, clients, MIDI, ping)
+linux/                         mimuz-link on Linux, ta-link only: mlink-bridge (bridge), mlink-port (client); ALSA sequencer ports
+third_party/ta-link/           ta-link (git submodule, pinned to a tag): its core, ESP32 HAL (Arduino library) and Linux HAL
 docs/                          overview, tutorials and API reference (Markdown; also shown on the web site)
 docs/ja/                       the overview and the tutorials in Japanese
 web/                           web site (browser): overview, tutorial, API reference, console, firmware uploader
@@ -88,6 +92,9 @@ mlink::loop();                               // from loop()
 
 ## Build and upload (arduino-cli, esp32 core 3.3.8)
 
+Clone with the submodule (`git clone --recursive`, or `git submodule update --init` in a clone): it is needed for the
+ta-link builds and for Linux. The commands below build for ESP-NOW; for ta-link see [Radios](#radios-esp-now-and-ta-link).
+
 ```sh
 # Bridge (S3): select USB Mode = TinyUSB explicitly
 cd examples/bridge
@@ -108,6 +115,41 @@ arduino-cli compile -u -p <port> --libraries ../../libs \
 - If uploading to the S3 reports `Failed uploading`, check `arduino-cli board list` for the bootloader port and run `arduino-cli upload` again on that port.
 - Start the bridge first (the radio channel survey takes about 12 s), then the C6, and they connect right away. In the other order a registered C6 waits on BLE and searches for its bridge again every 20 s, so it still connects later. An unregistered C6 does not search again; restart it near the bridge.
 - On the first connection, macOS may hold the device at "Allow accessory to connect".
+
+## Radios (ESP-NOW and ta-link)
+
+The radio is chosen when the firmware is built. ESP-NOW is the default. ta-link (experimental) is built with
+`MIMUZ_LINK_TRANSPORT_TALINK` and the ta-link Arduino library from the submodule:
+
+```sh
+npm run build:talink        # bridge, test client and basic client into web/www/firmware/talink/ (firmware page)
+
+# or by hand, e.g. the test client:
+cd examples/client
+arduino-cli compile -u -p <port> --libraries ../../libs --libraries ../../test --libraries ../../third_party/ta-link/arduino \
+  --build-property "compiler.cpp.extra_flags=-DMIMUZ_LINK_TRANSPORT_TALINK" \
+  --fqbn esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc,PartitionScheme=huge_app c6_test_device
+```
+
+In a sketch, `#define MIMUZ_LINK_TRANSPORT_TALINK` before including the mimuz-link headers does the same; the
+ta-link library (`third_party/ta-link/arduino/ta_link`) has to be installed next to mimuz-link.
+
+- The packets are the same, but devices on different radios cannot hear each other: write the same radio to a bridge
+  and to all of its clients. The BLE-MIDI fallback of a client is the same on both.
+- Writing firmware keeps the settings, pairings included. Each pairing records the radio it was made on (pairings
+  saved by 0.1.6 and earlier were made on ESP-NOW). When both sides run the same radio again, the pairing works as it
+  is. A client whose bridge does not answer and was paired on the other radio says so on its serial log.
+- Every device tells its radio: `info` reports `radio=espnow|talink` (with ta-link also `talink=`, `talink_spec=` and
+  `talink_wire=`), a client `paired_via=`, a bridge `registered_other_radio=`; `registry` reports `via=` for each
+  registration. The firmware manifests record `"radio"`, and the firmware page can check a device before writing.
+- Linux (`linux/`) runs ta-link only. It works with ESP32 devices built for ta-link; see [linux/README.md](linux/README.md).
+- Measured on one setup (one bridge and three clients nearby, application ping round trip): the median was about the
+  same as ESP-NOW (1.58 ms against 1.59 ms), the 95th percentile a little lower (2.06-2.12 ms against 2.19-2.30 ms).
+
+| | ESP-NOW firmware | ta-link firmware | Linux |
+|---|---|---|---|
+| ESP-NOW firmware | yes | no | no |
+| ta-link firmware | no | yes | yes |
 
 ## Wiring
 
@@ -184,11 +226,11 @@ git push origin main && git push origin v0.2.0  # the tag last
 
 1. writes the version into package.json, the firmware (`MIMUZ_LINK_VERSION`), library.properties and
    web/package.json (`npm version <version> --no-git-tag-version`), and commits "Version <version>";
-2. builds the bridge and client firmware from that commit (`npm run build`, arduino-cli) and commits it
-   (web/www/firmware, "Firmware <version>");
+2. builds the bridge and client firmware for both radios from that commit (`web/firmware/build.sh all`, arduino-cli)
+   and commits it (web/www/firmware and web/www/firmware/talink, "Firmware <version>");
 3. tags that commit `v<version>`, so the tag holds the firmware built for it.
 
-`npm run build` alone builds for testing; it stops if the sources do not carry the version in `package.json`, and
+`npm run build` (ESP-NOW) and `npm run build:talink` alone build for testing; it stops if the sources do not carry the version in `package.json`, and
 warns about uncommitted changes. Each manifest records the version and the source commit.
 
 ## PC tools (`examples/pc/`)
@@ -216,3 +258,7 @@ Viewer for checking the feel: run `cd examples/pc/web && npm install && npm star
 ## License
 
 [LICENSE](LICENSE) (MIT)
+
+ta-link (`third_party/ta-link`, used by the ta-link firmware and by `linux/`) is licensed under the Apache License 2.0
+(its LICENSE and NOTICE). The ta-link firmware on the firmware page comes with those two files
+(`web/www/firmware/talink/`).

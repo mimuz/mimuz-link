@@ -13,6 +13,7 @@ PC ~~ BLE-MIDI ~~ client (when no bridge is found)
 - Multiple devices: up to 8 clients can be connected to one bridge at the same time. Messages can also be delivered between clients, per MIDI channel.
 - Delivery: Note Off messages are resent if they are not delivered. Note On messages that have waited too long are dropped.
 - Configuration: one-line commands over USB serial, or as SysEx through the bridge. Settings are stored in non-volatile memory.
+- Radio: ESP-NOW by default. The firmware can also be built for [ta-link](https://github.com/tadfmac/ta-link) (experimental), an open transport that also runs on Linux with a USB Wi-Fi adapter (`linux/`). A bridge and its clients must run the same radio.
 
 > **Note: esp32 Arduino core 3.3.8 only.** mimuz-link uses parts of the esp32 core and ESP-IDF that are not public API, so it works only with the version it was verified on, **esp32 core 3.3.8**. The build stops with an error on any other core. Install it with `arduino-cli core install esp32:esp32@3.3.8` (in the Arduino IDE: Boards Manager → esp32 by Espressif Systems → version 3.3.8).
 
