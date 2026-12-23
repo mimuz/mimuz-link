@@ -170,3 +170,4 @@ __pycache__/
 # Build output
 examples/pc/mlping/mlping
 examples/*/*/build/
+web/www/firmware/talink/

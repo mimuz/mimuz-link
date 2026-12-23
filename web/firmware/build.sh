@@ -11,6 +11,7 @@
 #  - 2026/11/22 : Version from the top package.json (checked against the firmware); run by "npm run build"
 #  - 2026/11/22 : Record the source commit; quiet about the missing tag when run by release.sh
 #  - 2026/11/23 : Also the basic client example (www/firmware/basic)
+#  - 2026/12/23 : Radio as the first argument: espnow (www/firmware/<name>), talink (www/firmware/talink/<name>) or all
 #
 # Builds the bridge (examples/bridge/s3_bridge), the client test device (examples/client/c6_test_device, "client") and
 # the basic client example (examples/client/basic, "basic") with arduino-cli and
@@ -24,11 +25,43 @@
 # there are uncommitted changes or (except in a release, see release.sh, where the tag comes after the firmware
 # commit) the commit is not the one tagged v<version>. Each manifest records the source commit ("rev").
 #
-# usage: npm run build   (or web/firmware/build.sh; needs arduino-cli with the esp32 core, see the README)
+# The radio is chosen at build time. espnow (the default) is built as before into www/firmware/<name>/. talink defines
+# MIMUZ_LINK_TRANSPORT_TALINK, takes the ta-link library from the submodule third_party/ta-link (pinned to a tag) and
+# writes www/firmware/talink/<name>/, with the ta-link LICENSE and NOTICE (Apache-2.0) next to it. Each manifest records
+# the radio ("radio"), and for talink the ta-link version ("talink").
+#
+# usage: npm run build            (ESP-NOW; or web/firmware/build.sh [espnow|talink|all])
+#        npm run build:talink     (ta-link)
+# needs arduino-cli with the esp32 core, see the README
 set -e
 
+RADIO=${1:-espnow}
+case "$RADIO" in
+  espnow|talink) ;;
+  all) sh "$0" espnow && exec sh "$0" talink ;;
+  *) echo "usage: build.sh [espnow|talink|all]" >&2; exit 2 ;;
+esac
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="$ROOT/web/www/firmware"
+TALINK="$ROOT/third_party/ta-link"
+LIBS="--libraries $ROOT/libs --libraries $ROOT/test"
+FLAGS=""
+TLVER=""
+SUFFIX=""
+if [ "$RADIO" = talink ]; then
+  if [ ! -f "$TALINK/arduino/ta_link/src/ta_link.h" ]; then
+    echo "ta-link is missing; run: git submodule update --init" >&2
+    exit 1
+  fi
+  OUT="$OUT/talink"
+  LIBS="$LIBS --libraries $TALINK/arduino"
+  FLAGS="-DMIMUZ_LINK_TRANSPORT_TALINK"
+  TLVER=$(sed -n 's/^#define TL_LIB_VERSION "\(.*\)"/\1/p' "$TALINK/core/include/ta_link.h")
+  SUFFIX=", ta-link"
+  mkdir -p "$OUT"
+  cp "$TALINK/LICENSE" "$OUT/LICENSE-ta-link.txt"
+  cp "$TALINK/NOTICE" "$OUT/NOTICE-ta-link.txt"
+fi
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -38,7 +71,8 @@ node "$ROOT/web/firmware/sync-version.mjs" --check || {
   exit 1
 }
 REV=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)
-if [ -n "$(git -C "$ROOT" status --porcelain -- . ':!web/www/firmware' 2>/dev/null)" ]; then
+if [ -n "$(git -C "$ROOT" status --porcelain -- . ':!web/www/firmware' 2>/dev/null)" ] ||
+   [ -n "$(git -C "$TALINK" status --porcelain 2>/dev/null)" ]; then
   REV="$REV-dirty"
   echo "warning: building with uncommitted changes ($REV); a release is built by: npm run release -- <version>" >&2
 elif [ -z "$MIMUZ_RELEASE" ] && [ "$(git -C "$ROOT" describe --tags --exact-match 2>/dev/null)" != "v$VERSION" ]; then
@@ -52,9 +86,12 @@ BOOT_APP0="$CORE/tools/partitions/boot_app0.bin"
 # build <name> <title> <chip family> <fqbn> <sketch dir>
 build() {
   name=$1 title=$2 chip=$3 fqbn=$4 sketch=$5
+  [ -n "$SUFFIX" ] && title="${title%)}$SUFFIX)"  # e.g. "mimuz-link bridge (XIAO ESP32-S3, ta-link)"
   base=$(basename "$sketch")
-  echo "== $name ($fqbn)"
-  arduino-cli compile --libraries "$ROOT/libs" --libraries "$ROOT/test" --fqbn "$fqbn" --output-dir "$TMP/$name" "$ROOT/$sketch"
+  echo "== $name $RADIO ($fqbn)"
+  # shellcheck disable=SC2086
+  arduino-cli compile $LIBS --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=$FLAGS" \
+    --build-property "compiler.c.extra_flags=$FLAGS" --output-dir "$TMP/$name" "$ROOT/$sketch"
   rm -rf "${OUT:?}/$name"
   mkdir -p "$OUT/$name"
   cp "$TMP/$name/$base.ino.bootloader.bin" "$OUT/$name/bootloader.bin"
@@ -66,6 +103,7 @@ build() {
 {
   "name": "$title",
   "version": "$VERSION",
+  "radio": "$RADIO",$( [ -n "$TLVER" ] && printf '\n  "talink": "%s",' "$TLVER")
   "rev": "$REV",
   "built": "$BUILT",
   "app_size": $size,
@@ -93,4 +131,4 @@ build client "mimuz-link client test device (XIAO ESP32-C6)" "ESP32-C6" \
   "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc,PartitionScheme=huge_app" examples/client/c6_test_device
 build basic "mimuz-link client: basic example (XIAO ESP32-C6)" "ESP32-C6" \
   "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc,PartitionScheme=huge_app" examples/client/basic
-echo "version $VERSION, rev $REV"
+echo "version $VERSION, radio $RADIO, rev $REV"

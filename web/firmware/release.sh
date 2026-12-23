@@ -8,12 +8,13 @@
 #  ver. history
 #
 #  - 2026/11/22 : Start Writing
+#  - 2026/12/23 : Build the firmware for both radios (ESP-NOW and ta-link)
 #
 # The tag v<version> goes on a commit that already holds the firmware built for that version:
 #   1. "npm version <version> --no-git-tag-version": package.json, and through the "version" script the firmware
 #      sources (MIMUZ_LINK_VERSION), library.properties and web/package.json
 #   2. commit "Version <version>"
-#   3. build the bridge and client firmware from that commit (web/firmware/build.sh)
+#   3. build the bridge and client firmware for both radios from that commit (web/firmware/build.sh all)
 #   4. commit "Firmware <version>" (web/www/firmware)
 #   5. tag v<version> on that commit
 # Nothing is pushed. Push the branch first and the tag last:
@@ -43,8 +44,8 @@ npm version "$NEW" --no-git-tag-version
 git add package.json
 git commit -m "Version $NEW"
 
-MIMUZ_RELEASE=1 sh ./web/firmware/build.sh
-git add web/www/firmware
+MIMUZ_RELEASE=1 sh ./web/firmware/build.sh all
+git add -f web/www/firmware  # -f: the ta-link firmware (www/firmware/talink) is ignored outside a release
 git commit -m "Firmware $NEW"
 
 git tag -a "v$NEW" -m "mimuz-link $NEW"

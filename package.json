@@ -5,7 +5,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "sh ./web/firmware/build.sh",
+    "build": "sh ./web/firmware/build.sh espnow",
+    "build:talink": "sh ./web/firmware/build.sh talink",
     "release": "sh ./web/firmware/release.sh",
     "start": "cd ./web && npm start",
     "server": "cd ./web && npm install --omit=dev --no-audit --no-fund && (npx --yes pm2 delete mimuz-link-console || true) && npx --yes pm2 start ./app.mjs --name mimuz-link-console",
