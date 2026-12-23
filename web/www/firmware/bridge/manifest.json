@@ -1,9 +1,10 @@
 {
   "name": "mimuz-link bridge (XIAO ESP32-S3)",
-  "version": "0.1.6",
-  "rev": "6b65a01",
-  "built": "2026-12-06T00:15:21+0900",
-  "app_size": 969664,
+  "version": "0.2.0",
+  "radio": "espnow",
+  "rev": "1b384ed",
+  "built": "2026-12-23T20:30:02+0900",
+  "app_size": 970304,
   "new_install_prompt_erase": false,
   "new_install_improv_wait_time": 0,
   "builds": [
