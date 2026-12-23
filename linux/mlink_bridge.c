@@ -26,8 +26,17 @@
  *                      1-15 (radiotap DATA_RETRIES) had no effect with mt76
  *     -v               Log connections, labels, and statistics every 10 seconds
  *
- *   Commands (echo "ports" > FIFO; the results appear in the log on standard output):
- *     ports, registry, unregister <MAC|all>, switch_channel <1-13>, label_request [<port>|all], stats
+ *   Commands: the config commands of the ESP32 bridge (docs/config-commands.md), from the FIFO
+ *   (echo "ports" > FIFO, or "@<id> ports"; the replies appear in the log on standard output) or as SysEx from MIDI
+ *   programs (cmd 03, see below): info, get, set, ports, registry, unregister <MAC|all>,
+ *   label_request [<port>|all], switch_channel <1-13>, port <n> <command...> (relayed to the client), and stats
+ *   (Linux only). survey and resurvey are not supported (this bridge does not survey channels).
+ *
+ *   MIDI programs see one ALSA client "mi:muz:bridgeLinux-<unique ID>" with 8 ports named
+ *   "mi:muz:bridgeLinux-<unique ID> <n> [<label>]". The unique ID is made from the IF's MAC as on the ESP32. The web
+ *   driver finds the bridge by this name (Web MIDI on Linux shows the port names) and talks to it with the same SysEx
+ *   as to the ESP32 bridge ("SysEx over USB-MIDI" in docs/config-commands.md): port inquiry (01), bridge inquiry (02),
+ *   config commands (03), and the port reply sent by itself when a client connects, leaves or tells its label.
  *
  * Same as the ESP32 bridge:
  *   - Registration: accept PAIR_REQ only when the RSSI is ENM_PAIR_RSSI_MIN or more. Reply with PAIR_ACK carrying the
@@ -49,8 +58,7 @@
  *   - Free a port when nothing arrives for 16 seconds
  *   - Channel change: send CH_SWITCH twice to the connected clients, then move
  *
- * Not done yet: surveying channels to pick one, relaying config commands (port <n> ...), queries over SysEx,
- * per-client PHY rate (the Linux HAL sends at one rate)
+ * Not done: surveying channels to pick one, per-client PHY rate (the Linux HAL sends at one rate)
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -84,6 +92,12 @@
 #define LABEL_REQ_GAP_MS 2000
 #define LABEL_REQ_MAX 5
 #define TAG_MIDI 0x80000000u
+#define BRIDGE_NAME_PREFIX "mi:muz:bridgeLinux"  /* + "-" + unique ID; what drivers look for in MIDI port names */
+#define CMD_MAX 180         /* longest config command line (MIMUZ_LINK_CMD_MAX of the ESP32 version) */
+#define SX_FORMAT 2         /* format version of the SysEx replies (as the ESP32 bridge) */
+#define SX_LINE_MAX 240     /* text in one SysEx reply message of cmd 03 */
+#define RELAY_RESEND_MS 150 /* a relayed command is sent again until its reply arrives */
+#define RELAY_TIMEOUT_MS 1500
 #define PKT_BUF (ENM_HDR_LEN + (5 * ENM_RETRY_MAX > 3 * ENM_BATCH_MAX ? 5 * ENM_RETRY_MAX : 3 * ENM_BATCH_MAX))
 
 /* ---- Settings ---- */
@@ -97,6 +111,9 @@ static struct {
 } C = {.rate = ENM_RATE_DEFAULT};
 
 static uint8_t channel;
+static uint16_t noteon_max_age_ms = ENM_NOTEON_MAX_AGE_MS;  /* "noteon_max_age_ms" (saved in the state file) */
+static char bridge_name[ENM_DEVNAME_MAX + 1];  /* BRIDGE_NAME_PREFIX "-" unique ID */
+static bool sx_notify_on;  /* a MIDI program has sent an inquiry: port changes are told by SysEx from then on */
 static seqmidi_t SEQ;
 static int alsa_port[NUM_PORTS];
 static int wake_fd = -1, ctl_fd = -1;
@@ -194,6 +211,7 @@ static void logf_(const char *fmt, ...)
 }
 #define MACF "%02x:%02x:%02x:%02x:%02x:%02x"
 #define MACA(m) (m)[0], (m)[1], (m)[2], (m)[3], (m)[4], (m)[5]
+#define MACU "%02X:%02X:%02X:%02X:%02X:%02X"  /* as the ESP32 bridge writes MACs in replies */
 
 static void wake(void)
 {
@@ -209,7 +227,7 @@ static bool parse_mac(const char *s, uint8_t mac[6])
     return true;
 }
 
-/* ---- State file: ch=N, and reg=MAC<TAB>label<TAB>device name<TAB>model ---- */
+/* ---- State file: ch=N, noteon_max_age_ms=N, and reg=MAC<TAB>label<TAB>device name<TAB>model ---- */
 static void field(char *dst, size_t n, const char *src)
 {
     snprintf(dst, n, "%s", src ? src : "");
@@ -223,9 +241,11 @@ static void state_load(void)
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
-        unsigned ch;
+        unsigned ch, age;
         if (sscanf(line, "ch=%u", &ch) == 1 && ch >= 1 && ch <= 13) {
             if (!channel) channel = (uint8_t)ch;
+        } else if (sscanf(line, "noteon_max_age_ms=%u", &age) == 1 && age <= 2000) {
+            noteon_max_age_ms = (uint16_t)age;
         } else if (!strncmp(line, "reg=", 4) && reg_n < REG_MAX) {
             char *p = line + 4;
             char *mac = strsep(&p, "\t"), *lb = strsep(&p, "\t"), *nm = strsep(&p, "\t"), *md = strsep(&p, "\t");
@@ -258,6 +278,7 @@ static void state_save(void)
     pthread_mutex_lock(&M);
     fprintf(f, "ch=%u\n", channel);
     fprintf(f, "radio=%s\n", enm_radio_name(ENM_RADIO_TALINK));  /* the radio the registrations were made on */
+    fprintf(f, "noteon_max_age_ms=%u\n", noteon_max_age_ms);
     for (int i = 0; i < reg_n; i++)
         fprintf(f, "reg=" MACF "\t%s\t%s\t%s\n", MACA(reg[i].mac), reg[i].label, reg[i].name, reg[i].model);
     reg_dirty = false;
@@ -405,6 +426,37 @@ static void midi_to_alsa(int i, const uint8_t *m)
     ST.midi_out++;
 }
 
+/* ---- Relaying config commands to clients ("port <n> ...") ---- */
+/* Where the replies of a command go: SysEx on a bridge port (the one the command came in on), or the log */
+typedef struct { int sx; } out_t;  /* sx: port index 0-7, or -1 = the log */
+static const out_t OUT_LOG = {-1};
+static struct {
+    bool on;                 /* waiting for a reply (main thread only) */
+    char id[33];
+    out_t out;
+    uint8_t mac[6];
+    uint8_t buf[ENM_HDR_LEN + ENM_CMD_TEXT_MAX + 2];
+    size_t len;
+    uint16_t seq;
+    uint64_t last_ms, deadline_ms;
+    /* Shared with the receive thread (M) */
+    char want[36];           /* "@<id> ": what the reply must start with ("" = none expected) */
+    bool ready;
+    char reply[ENM_CMD_TEXT_MAX + 1];
+} RL;
+
+/* A reply to a relayed command (call with M held). Replies duplicated by resends and stale ones are dropped */
+static void relay_reply(const uint8_t *d, size_t n)
+{
+    uint8_t len = d[3];
+    if (len > ENM_CMD_TEXT_MAX || n < (size_t)ENM_HDR_LEN + len || RL.ready || !RL.want[0]) return;
+    size_t wl = strlen(RL.want);
+    if (len < wl || memcmp(d + ENM_HDR_LEN, RL.want, wl)) return;
+    memcpy(RL.reply, d + ENM_HDR_LEN, len);
+    RL.reply[len] = 0;
+    RL.ready = true;
+}
+
 /* ---- ta-link callbacks (receive thread) ---- */
 static void on_recv(const uint8_t src[6], const uint8_t *d, size_t n, const tl_rx_info_t *info, void *user)
 {
@@ -453,6 +505,7 @@ static void on_recv(const uint8_t src[6], const uint8_t *d, size_t n, const tl_r
             pt->label_known = false;
             pt->label_req_ms = now_ms();
             pt->label_req_n = 0;
+            pt->name_dirty = true;  /* the PC sees the client leave and come back (state 1, then 2 with its label) */
             logf_("port %d <- " MACF " (reconnected)", i + 1, MACA(src));
         }
         pt->last_rx_ms = pt->last_act_ms = now_ms();
@@ -608,6 +661,10 @@ static void on_recv(const uint8_t src[6], const uint8_t *d, size_t n, const tl_r
     case PKT_CFG:
         if (p.aux < ENM_RATE_NUM) pt->rate = (uint8_t)p.aux;
         break;
+    case PKT_CMD_REPLY:  /* reply to a relayed config command; written out by relay_poll */
+        pt->last_act_ms = now_ms();
+        relay_reply(d, n);
+        break;
     default:
         break;
     }
@@ -728,7 +785,7 @@ static bool ptx_build(port_t *q)
         txe_t *x = &q->ring[q->tail % PTX_LEN];
         q->tail++;
         if (!q->active || memcmp(q->mac, x->mac, 6)) { ST.tx_skipped++; continue; }
-        if (enm_is_note_on(x->m) && t - x->t_enq > (uint64_t)ENM_NOTEON_MAX_AGE_MS * 1000) { ST.noteon_expired++; continue; }
+        if (enm_is_note_on(x->m) && noteon_max_age_ms && t - x->t_enq > (uint64_t)noteon_max_age_ms * 1000) { ST.noteon_expired++; continue; }
         if (!n) memcpy(q->pmac, x->mac, 6);
         memcpy(q->pkt + ENM_HDR_LEN + 3 * n, x->m, 3);
         n++;
@@ -816,19 +873,145 @@ static void switch_channel(uint8_t ch)
     logf_("moved to ch %u (notified %d clients; the move took %llu ms)", ch, n, (unsigned long long)(now_ms() - t0));
 }
 
-/* ---- Commands (from the FIFO) ---- */
-static void print_ports(void)
+/* ---- Replies (main thread) ---- */
+static const uint8_t SX_HEAD[4] = {0xF0, 0x7D, 0x4D, 0x4C};
+enum { SX_PORT = 0x01, SX_BRIDGE = 0x02, SX_CMD = 0x03, SX_REPLY = 0x40 };
+
+/* One reply line: to the log, or as SysEx cmd 03 replies (43 <more> <text>, SX_LINE_MAX characters per message) */
+static void out_text(const out_t *o, const char *t)
 {
-    struct { int port; port_t p; } v[NUM_PORTS];
+    if (o->sx < 0) { logf_("%s", t); return; }
+    size_t n = strlen(t);
+    do {
+        size_t k = n > SX_LINE_MAX ? SX_LINE_MAX : n;
+        uint8_t m[7 + SX_LINE_MAX];
+        size_t at = 0;
+        memcpy(m, SX_HEAD, 4);
+        at = 4;
+        m[at++] = SX_CMD | SX_REPLY;
+        m[at++] = n > SX_LINE_MAX;
+        for (size_t i = 0; i < k; i++) m[at++] = (uint8_t)t[i] & 0x7F;
+        m[at++] = 0xF7;
+        seqmidi_write_sysex(&SEQ, alsa_port[o->sx], m, at);
+        t += k;
+        n -= k;
+    } while (n);
+}
+
+static void outf(const out_t *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void outf(const out_t *o, const char *fmt, ...)
+{
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof(b), fmt, ap);
+    va_end(ap);
+    out_text(o, b);
+}
+
+static size_t sx_str(uint8_t *o, size_t at, const char *str, size_t max)
+{
+    size_t n = strnlen(str, max);
+    o[at++] = (uint8_t)n;
+    for (size_t i = 0; i < n; i++) o[at++] = (uint8_t)str[i] & 0x7F;
+    return at;
+}
+
+/* Port reply (41): asked, or told by itself when the client of the port changed */
+static void sx_port_reply(int k)
+{
+    char name[ENM_DEVNAME_MAX + 1] = "", label[ENM_LABEL_MAX + 1] = "", model[ENM_MODEL_MAX + 1] = "";
+    uint8_t state = 0;
+    pthread_mutex_lock(&M);
+    const port_t *pt = &ports[k];
+    if (pt->active) {
+        state = pt->label_known ? 2 : 1;
+        snprintf(name, sizeof(name), "%s", pt->dev_name);
+        snprintf(label, sizeof(label), "%s", pt->label);
+        snprintf(model, sizeof(model), "%s", pt->model);
+    }
+    pthread_mutex_unlock(&M);
+    uint8_t o[9 + ENM_DEVNAME_MAX + 1 + ENM_LABEL_MAX + 1 + ENM_MODEL_MAX + 1];
+    size_t n = 4;
+    memcpy(o, SX_HEAD, 4);
+    o[n++] = SX_PORT | SX_REPLY;
+    o[n++] = SX_FORMAT;
+    o[n++] = (uint8_t)(k + 1);
+    o[n++] = state;
+    n = sx_str(o, n, name, ENM_DEVNAME_MAX);
+    n = sx_str(o, n, label, ENM_LABEL_MAX);
+    n = sx_str(o, n, model, ENM_MODEL_MAX);
+    o[n++] = 0xF7;
+    seqmidi_write_sysex(&SEQ, alsa_port[k], o, n);
+}
+
+static int ports_used(void)
+{
+    int used = 0;
+    pthread_mutex_lock(&M);
+    for (int i = 0; i < NUM_PORTS; i++) used += ports[i].active;
+    pthread_mutex_unlock(&M);
+    return used;
+}
+
+/* Bridge reply (42) */
+static void sx_bridge_reply(int k)
+{
+    uint8_t o[16 + ENM_DEVNAME_MAX + 16];
+    size_t n = 4;
+    memcpy(o, SX_HEAD, 4);
+    o[n++] = SX_BRIDGE | SX_REPLY;
+    o[n++] = SX_FORMAT;
+    n = sx_str(o, n, bridge_name, ENM_DEVNAME_MAX);
+    n = sx_str(o, n, MIMUZ_LINK_VERSION, 15);
+    o[n++] = channel & 0x7F;
+    o[n++] = (uint8_t)ports_used();
+    o[n++] = NUM_PORTS;
+    o[n++] = 0xF7;
+    seqmidi_write_sysex(&SEQ, alsa_port[k], o, n);
+}
+
+/* ---- Config commands (from the FIFO and from SysEx; main thread) ---- */
+static bool parse_uint(const char *str, uint32_t *v)
+{
+    char *e;
+    *v = (uint32_t)strtoul(str, &e, 0);
+    return e != str && *e == 0;
+}
+
+static void stats_text(char *b, size_t n)
+{
+    tl_stats_t st;
+    tl_get_stats(&st);
+    snprintf(b, n,
+             "MIDI in %u out %u | routed %u (dropped %u) | sent %u packets (not delivered %u, no result %u, waited for a slot %u), dropped %u, "
+             "asleep %u, unresponsive %u, stale Note On %u | "
+             "Note Off resent %u recovered %u gave up %u | received duplicate %u, RETRY received %u duplicate %u | registered %u, "
+             "connected %u, rejected %u | ta-link retry %u noack %u late ACK %u (last one %u us after the first send) | "
+             "ALSA ignored %u write failed %u SysEx %u",
+             ST.midi_in, ST.midi_out, ST.routed, ST.route_drop, ST.tx_pkts, ST.tx_fail, ST.tx_timeout, ST.tx_full, ST.txq_drop, ST.tx_asleep, ST.tx_skipped,
+             ST.noteon_expired, ST.off_retried, ST.off_recovered, ST.off_giveup, ST.rx_dup, ST.retry_acc, ST.retry_dup, ST.pairs, ST.connects, ST.rejects,
+             st.tx_retry, st.res_no_ack, st.rx_ack_nomatch, st.dbg_late_age, SEQ.rx_ignored, SEQ.tx_err, SEQ.rx_sysex);
+}
+
+static void print_stats(void)
+{
+    char b[900];
+    stats_text(b, sizeof(b));
+    logf_("%s", b);
+}
+
+static void cmd_ports(const char *id, const out_t *o)
+{
+    struct { int port; port_t p; bool asleep; } v[NUM_PORTS];
     int cnt = 0;
     uint64_t ms = now_ms();
-    bool asleep[NUM_PORTS];
     pthread_mutex_lock(&M);
     for (int i = 0; i < NUM_PORTS; i++)
         if (ports[i].active) {
             v[cnt].port = i;
             v[cnt].p = ports[i];
-            asleep[cnt] = port_asleep(&ports[i]);
+            v[cnt].asleep = port_asleep(&ports[i]);
             cnt++;
         }
     pthread_mutex_unlock(&M);
@@ -837,38 +1020,29 @@ static void print_ports(void)
         tl_peer_info_t ti;
         memset(&ti, 0, sizeof(ti));
         tl_peer_info(p->mac, &ti);
-        logf_("+ port=%d mac=" MACF " tack_us=%u noack_run=%u rx_channels=0x%04x phy_rate=%u idle_ms=%llu rssi=%d tx_fail=%u sleep_ms=%u asleep=%d label=%s name=%s model=%s",
-              v[k].port + 1, MACA(p->mac), ti.tack_us, ti.noack_run, p->rx_mask, p->rate, (unsigned long long)(ms - p->last_rx_ms), p->rssi, p->tx_fail_cnt,
-              p->sleep_ms, asleep[k], p->label, p->dev_name, p->model);
+        outf(o, "@%s + port=%d mac=" MACU " rx_channels=0x%04X phy_rate=%u idle_ms=%llu rssi=%d tx_fail=%u sleep_ms=%u asleep=%d label=%s name=%s model=%s tack_us=%u noack_run=%u",
+             id, v[k].port + 1, MACA(p->mac), p->rx_mask, p->rate, (unsigned long long)(ms - p->last_rx_ms), p->rssi, p->tx_fail_cnt, p->sleep_ms,
+             v[k].asleep, p->label, p->dev_name, p->model, ti.tack_us, ti.noack_run);
     }
-    logf_("ok count=%d channel=%u", cnt, channel);
+    outf(o, "@%s ok count=%d", id, cnt);
 }
 
-static void print_registry(void)
+static void cmd_registry(const char *id, const out_t *o)
 {
+    static reg_t r[REG_MAX];
+    int pt[REG_MAX];
     pthread_mutex_lock(&M);
-    for (int i = 0; i < reg_n; i++)
-        logf_("+ reg=%d mac=" MACF " connected=%d label=%s name=%s model=%s", i + 1, MACA(reg[i].mac), port_find(reg[i].mac) >= 0 ? port_find(reg[i].mac) + 1 : 0,
-              reg[i].label, reg[i].name, reg[i].model);
+    int n = reg_n;
+    memcpy(r, reg, sizeof(reg_t) * (size_t)n);
+    for (int i = 0; i < n; i++) pt[i] = port_find(reg[i].mac) + 1;
     pthread_mutex_unlock(&M);
-    logf_("ok count=%d", reg_n);
+    for (int i = 0; i < n; i++)
+        outf(o, "@%s + mac=" MACU " port=%d via=%s label=%s name=%s model=%s", id, MACA(r[i].mac), pt[i],
+             enm_radio_name(ENM_RADIO_TALINK), r[i].label, r[i].name, r[i].model);
+    outf(o, "@%s ok count=%d", id, n);
 }
 
-static void print_stats(void)
-{
-    tl_stats_t s;
-    tl_get_stats(&s);
-    logf_("MIDI in %u out %u | routed %u (dropped %u) | sent %u packets (not delivered %u, no result %u, waited for a slot %u), dropped %u, "
-          "asleep %u, unresponsive %u, stale Note On %u | "
-          "Note Off resent %u recovered %u gave up %u | received duplicate %u, RETRY received %u duplicate %u | registered %u, "
-          "connected %u, rejected %u | ta-link retry %u noack %u late ACK %u (last one %u us after the first send) | "
-          "ALSA ignored %u write failed %u",
-          ST.midi_in, ST.midi_out, ST.routed, ST.route_drop, ST.tx_pkts, ST.tx_fail, ST.tx_timeout, ST.tx_full, ST.txq_drop, ST.tx_asleep, ST.tx_skipped,
-          ST.noteon_expired, ST.off_retried, ST.off_recovered, ST.off_giveup, ST.rx_dup, ST.retry_acc, ST.retry_dup, ST.pairs, ST.connects, ST.rejects,
-          s.tx_retry, s.res_no_ack, s.rx_ack_nomatch, s.dbg_late_age, SEQ.rx_ignored, SEQ.tx_err);
-}
-
-static void label_request(int only)
+static int label_request(int only)
 {
     uint8_t macs[NUM_PORTS][6];
     int n = 0;
@@ -882,30 +1056,127 @@ static void label_request(int only)
         }
     pthread_mutex_unlock(&M);
     for (int i = 0; i < n; i++) reply(macs[i], PKT_LABEL_REQ, 0, 0);
-    logf_("ok label_request=%d", n);
+    return n;
 }
 
-static void run_command(char *line)
+/* port <n> <command...>: send it to the client on port n; the reply is written out by relay_poll */
+static void cmd_relay(const char *id, int argc, char **argv, const out_t *o)
 {
-    char *nl = strpbrk(line, "\r\n");
-    if (nl) *nl = 0;
-    char cmd[32] = "", arg[32] = "";
-    if (sscanf(line, "%31s %31s", cmd, arg) < 1) return;
-    logf_("> %s", line);
-    if (!strcmp(cmd, "ports")) print_ports();
-    else if (!strcmp(cmd, "registry")) print_registry();
-    else if (!strcmp(cmd, "stats")) print_stats();
-    else if (!strcmp(cmd, "switch_channel")) {
-        int ch = atoi(arg);
-        if (ch < 1 || ch > 13) logf_("err bad_value");
-        else switch_channel((uint8_t)ch);
-    } else if (!strcmp(cmd, "label_request")) {
-        int p = !arg[0] || !strcmp(arg, "all") ? -1 : atoi(arg) - 1;
-        label_request(p);
-    } else if (!strcmp(cmd, "unregister")) {
+    uint32_t v;
+    if (argc < 3 || !parse_uint(argv[1], &v) || v < 1 || v > NUM_PORTS) { outf(o, "@%s err usage:port_<1-8>_<command>", id); return; }
+    if (strlen(id) > 32) { outf(o, "@%s err bad_id", id); return; }
+    pthread_mutex_lock(&M);
+    bool active = ports[v - 1].active, asleep = active && port_asleep(&ports[v - 1]);
+    uint8_t mac[6];
+    memcpy(mac, ports[v - 1].mac, 6);
+    pthread_mutex_unlock(&M);
+    if (!active) { outf(o, "@%s err port_not_connected", id); return; }
+    if (asleep) { outf(o, "@%s err asleep", id); return; }  /* it receives nothing until it sends MIDI again */
+    if (RL.on) { outf(o, "@%s err busy", id); return; }
+    char text[ENM_CMD_TEXT_MAX + 1];
+    size_t len = (size_t)snprintf(text, sizeof(text), "@%s", id);
+    for (int i = 2; i < argc && len < ENM_CMD_TEXT_MAX; i++) len += (size_t)snprintf(text + len, sizeof(text) - len, " %s", argv[i]);
+    if (len > ENM_CMD_TEXT_MAX) len = ENM_CMD_TEXT_MAX;
+    enm_pkt_t h;
+    enm_pkt_init(&h, PKT_CMD);
+    h.len = (uint8_t)len;
+    h.seq = ++RL.seq;  /* the same on resends, so that the client runs the command once */
+    h.t_us = (uint32_t)now_us();
+    memcpy(RL.buf, &h, ENM_HDR_LEN);
+    memcpy(RL.buf + ENM_HDR_LEN, text, len);
+    RL.len = ENM_HDR_LEN + len;
+    memcpy(RL.mac, mac, 6);
+    pthread_mutex_lock(&M);
+    snprintf(RL.want, sizeof(RL.want), "@%s ", id);
+    RL.ready = false;
+    pthread_mutex_unlock(&M);
+    if (send_raw(RL.mac, RL.buf, RL.len, 0) < 0) {
+        pthread_mutex_lock(&M);
+        RL.want[0] = 0;
+        pthread_mutex_unlock(&M);
+        outf(o, "@%s err send_failed", id);
+        return;
+    }
+    snprintf(RL.id, sizeof(RL.id), "%s", id);
+    RL.out = *o;
+    RL.on = true;
+    RL.last_ms = now_ms();
+    RL.deadline_ms = RL.last_ms + RELAY_TIMEOUT_MS;
+}
+
+/* Writes out the reply of a relayed command, resends it, or gives up (main thread) */
+static void relay_poll(void)
+{
+    if (!RL.on) return;
+    char r[ENM_CMD_TEXT_MAX + 1];
+    pthread_mutex_lock(&M);
+    bool ready = RL.ready;
+    if (ready) {
+        memcpy(r, RL.reply, sizeof(r));
+        RL.ready = false;
+        RL.want[0] = 0;
+    }
+    pthread_mutex_unlock(&M);
+    uint64_t ms = now_ms();
+    if (ready) {
+        RL.on = false;
+        out_text(&RL.out, r);
+    } else if (ms > RL.deadline_ms) {
+        pthread_mutex_lock(&M);
+        RL.want[0] = 0;
+        pthread_mutex_unlock(&M);
+        RL.on = false;
+        outf(&RL.out, "@%s err timeout", RL.id);
+    } else if (ms - RL.last_ms >= RELAY_RESEND_MS) {
+        send_raw(RL.mac, RL.buf, RL.len, 0);
+        RL.last_ms = ms;
+    }
+}
+
+static void cmd_exec(const char *id, int argc, char **argv, const out_t *o)
+{
+    const char *c = argv[0];
+    uint32_t v;
+    if (!strcmp(c, "port")) cmd_relay(id, argc, argv, o);
+    else if (!strcmp(c, "info")) {
+        pthread_mutex_lock(&M);
+        int n = reg_n;
+        pthread_mutex_unlock(&M);
+        outf(o, "@%s ok name=%s kind=bridge fw=%s radio_channel=%u ports_used=%d ports=%d registered=%d registered_other_radio=0 radio=%s talink=%s talink_spec=%s talink_wire=%d platform=linux",
+             id, bridge_name, MIMUZ_LINK_VERSION, channel, ports_used(), NUM_PORTS, n, enm_radio_name(ENM_RADIO_TALINK), TL_LIB_VERSION, TL_SPEC_VERSION, TL_VERSION);
+    } else if (!strcmp(c, "get")) {
+        if (argc == 1 || !strcmp(argv[1], "noteon_max_age_ms")) outf(o, "@%s ok noteon_max_age_ms=%u", id, noteon_max_age_ms);
+        else outf(o, "@%s err unknown_key", id);
+    } else if (!strcmp(c, "set")) {
+        if (argc < 3) { outf(o, "@%s err usage:set_<key>_<value>", id); return; }
+        if (strcmp(argv[1], "noteon_max_age_ms")) { outf(o, "@%s err unknown_key", id); return; }
+        if (!parse_uint(argv[2], &v) || v > 2000) { outf(o, "@%s err bad_value", id); return; }
+        pthread_mutex_lock(&M);
+        noteon_max_age_ms = (uint16_t)v;
+        reg_dirty = true;  /* saved with the state */
+        pthread_mutex_unlock(&M);
+        outf(o, "@%s ok noteon_max_age_ms=%u", id, noteon_max_age_ms);
+    } else if (!strcmp(c, "ports")) cmd_ports(id, o);
+    else if (!strcmp(c, "registry")) cmd_registry(id, o);
+    else if (!strcmp(c, "stats")) {
+        char b[900];
+        stats_text(b, sizeof(b));
+        outf(o, "@%s ok %s", id, b);
+    } else if (!strcmp(c, "switch_channel")) {
+        if (argc < 2 || !parse_uint(argv[1], &v) || v < 1 || v > 13) { outf(o, "@%s err bad_value", id); return; }
+        switch_channel((uint8_t)v);
+        outf(o, "@%s ok radio_channel=%u", id, channel);
+    } else if (!strcmp(c, "label_request")) {
+        int only = -1;
+        if (argc > 1 && strcmp(argv[1], "all")) {
+            if (!parse_uint(argv[1], &v) || v < 1 || v > NUM_PORTS) { outf(o, "@%s err bad_value", id); return; }
+            only = (int)v - 1;
+        }
+        outf(o, "@%s ok asked=%d", id, label_request(only));
+    } else if (!strcmp(c, "unregister")) {
         uint8_t mac[6];
-        bool all = !strcmp(arg, "all");
-        if (!all && !parse_mac(arg, mac)) { logf_("err bad_value"); return; }
+        bool all = argc > 1 && !strcmp(argv[1], "all");
+        if (argc < 2 || (!all && !parse_mac(argv[1], mac))) { outf(o, "@%s err usage:unregister_<mac|all>", id); return; }
         int removed = 0;
         pthread_mutex_lock(&M);
         for (int i = reg_n - 1; i >= 0; i--)
@@ -918,9 +1189,41 @@ static void run_command(char *line)
             }
         reg_next = reg_n % REG_MAX;
         reg_dirty = true;
+        int n = reg_n;
         pthread_mutex_unlock(&M);
-        logf_("ok removed=%d", removed);
-    } else logf_("err unknown_command");
+        if (!all && !removed) outf(o, "@%s err not_registered", id);
+        else outf(o, "@%s ok registered=%d", id, n);
+    } else if (!strcmp(c, "survey") || !strcmp(c, "resurvey")) outf(o, "@%s err not_supported", id);  /* no channel survey on Linux */
+    else outf(o, "@%s err unknown_command", id);
+}
+
+/* One command line "<id> <command> <arguments...>" (the leading "@" already taken off) */
+static void run_line(char *line, const out_t *o)
+{
+    char *argv[10], *save = NULL;
+    const char *id = NULL;
+    int argc = 0;
+    for (char *t = strtok_r(line, " \t\r\n", &save); t; t = strtok_r(NULL, " \t\r\n", &save)) {
+        if (!id) id = t;
+        else if (argc < 10) argv[argc++] = t;
+    }
+    if (!id) return;
+    if (!argc) { outf(o, "@%s err empty", id); return; }
+    cmd_exec(id, argc, argv, o);
+}
+
+/* A line from the FIFO: "@<id> <command> ..." or just "<command> ..." (then the id is "-") */
+static void ctl_line(char *line)
+{
+    char *nl = strpbrk(line, "\r\n");
+    if (nl) *nl = 0;
+    while (*line == ' ' || *line == '\t') line++;
+    if (!*line) return;
+    logf_("> %s", line);
+    if (*line == '@') { run_line(line + 1, &OUT_LOG); return; }
+    char b[520];  /* a line of the FIFO buffer and "- " */
+    snprintf(b, sizeof(b), "- %s", line);
+    run_line(b, &OUT_LOG);
 }
 
 static void read_ctl(void)
@@ -935,7 +1238,7 @@ static void read_ctl(void)
         char *nl;
         while ((nl = strchr(buf, '\n'))) {
             *nl = 0;
-            run_command(buf);
+            ctl_line(buf);
             size_t used = (size_t)(nl + 1 - buf);
             memmove(buf, nl + 1, have - used + 1);
             have -= used;
@@ -944,12 +1247,36 @@ static void read_ctl(void)
     }
 }
 
+/* SysEx from a MIDI program on one of the bridge ports: the inquiries of the ESP32 bridge. Others are ignored */
+static void on_seq_sysex(int aport, const uint8_t *d, size_t n, void *user)
+{
+    (void)user;
+    int k = -1;
+    for (int i = 0; i < NUM_PORTS; i++)
+        if (alsa_port[i] == aport) k = i;
+    if (k < 0 || n < 6 || memcmp(d, SX_HEAD, 4)) return;
+    uint8_t cmd = d[4];
+    if (!(((cmd == SX_PORT || cmd == SX_BRIDGE) && n == 6) || (cmd == SX_CMD && n >= 7))) return;
+    sx_notify_on = true;  /* it speaks this protocol: port changes are told from now on */
+    if (cmd == SX_PORT) sx_port_reply(k);
+    else if (cmd == SX_BRIDGE) sx_bridge_reply(k);
+    else {
+        char line[CMD_MAX + 1];
+        size_t from = d[5] == '@' ? 6 : 5, len = n - 1 - from;
+        if (len > CMD_MAX) len = CMD_MAX;
+        memcpy(line, d + from, len);
+        line[len] = 0;
+        out_t o = {k};
+        run_line(line, &o);
+    }
+}
+
 /* ---- Periodic processing (the same rules as loop() of the ESP32 bridge) ---- */
 static void periodic(void)
 {
     uint8_t req[NUM_PORTS][6];
     int nreq = 0;
-    struct { int alsa; char name[64]; } ren[NUM_PORTS];
+    struct { int k; char name[72]; } ren[NUM_PORTS];  /* ALSA keeps 63 characters */
     int nren = 0;
     bool save;
     pthread_mutex_lock(&M);
@@ -964,9 +1291,10 @@ static void periodic(void)
         }
         if (p->name_dirty) {
             p->name_dirty = false;
-            ren[nren].alsa = alsa_port[i];
-            if (!p->active) snprintf(ren[nren].name, sizeof(ren[nren].name), "Port %d", i + 1);
-            else snprintf(ren[nren].name, sizeof(ren[nren].name), "Port %d %.30s", i + 1, p->label[0] ? p->label : p->dev_name);
+            ren[nren].k = i;
+            /* "<bridge name> <n> <label>": a DAW shows which device is on the port */
+            if (!p->active || !p->label[0]) snprintf(ren[nren].name, sizeof(ren[nren].name), "%s %d", bridge_name, i + 1);
+            else snprintf(ren[nren].name, sizeof(ren[nren].name), "%s %d %.30s", bridge_name, i + 1, p->label);
             nren++;
         }
     }
@@ -983,7 +1311,11 @@ static void periodic(void)
         if (!back) tl_peer_del(dels[i]);
     }
     for (int i = 0; i < nreq; i++) reply(req[i], PKT_LABEL_REQ, 0, 0);
-    for (int i = 0; i < nren; i++) seqmidi_rename_port(&SEQ, ren[i].alsa, ren[i].name);
+    for (int i = 0; i < nren; i++) {
+        seqmidi_rename_port(&SEQ, alsa_port[ren[i].k], ren[i].name);
+        if (sx_notify_on) sx_port_reply(ren[i].k);  /* the client of the port connected, left or told its label */
+    }
+    relay_poll();
     if (save) state_save();
 }
 
@@ -1046,11 +1378,27 @@ int main(int argc, char **argv)
     state_load();
     if (!channel) channel = 13;
 
-    int e = seqmidi_open_client(&SEQ, "mimuz-link bridge");
+    {   /* bridge name: prefix + "-" + 11 characters made from the IF's MAC (the same conversion as on ESP32) */
+        uint8_t mac[6] = {0};
+        char path[128];
+        snprintf(path, sizeof(path), "/sys/class/net/%s/address", C.ifname);
+        FILE *f = fopen(path, "r");
+        if (f) {
+            unsigned v[6];
+            if (fscanf(f, "%x:%x:%x:%x:%x:%x", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]) == 6)
+                for (int i = 0; i < 6; i++) mac[i] = (uint8_t)v[i];
+            fclose(f);
+        }
+        char uid[12];
+        enm_uid_from_mac(mac, uid);
+        snprintf(bridge_name, sizeof(bridge_name), "%s-%s", BRIDGE_NAME_PREFIX, uid);
+    }
+    int e = seqmidi_open_client(&SEQ, bridge_name);
     if (e) { fprintf(stderr, "cannot open the ALSA sequencer (%s)\n", strerror(-e)); return 1; }
+    seqmidi_set_sysex(&SEQ, on_seq_sysex, NULL);
     for (int i = 0; i < NUM_PORTS; i++) {
-        char nm[16];
-        snprintf(nm, sizeof(nm), "Port %d", i + 1);
+        char nm[64];
+        snprintf(nm, sizeof(nm), "%s %d", bridge_name, i + 1);
         alsa_port[i] = seqmidi_add_port(&SEQ, nm);
         if (alsa_port[i] < 0) { fprintf(stderr, "cannot create an ALSA port (%s)\n", strerror(-alsa_port[i])); return 1; }
     }
@@ -1077,7 +1425,7 @@ int main(int argc, char **argv)
     if (e) { fprintf(stderr, "cannot start ta-link (%s)\n", strerror(-e)); seqmidi_close(&SEQ); return 1; }
     tl_set_tack(cfg.tack_us, C.tack_adaptive);
     state_save();
-    logf_("mimuz-link %s (ENM_VERSION %d) bridge, Linux version, radio talink (ta-link %s, spec %s). ch %u, %d registered, ALSA %d:%d-%d, commands %s", MIMUZ_LINK_VERSION, ENM_VERSION, TL_LIB_VERSION, TL_SPEC_VERSION, channel, reg_n,
+    logf_("mimuz-link %s (ENM_VERSION %d) bridge, Linux version, radio talink (ta-link %s, spec %s). %s, ch %u, %d registered, ALSA %d:%d-%d, commands %s", MIMUZ_LINK_VERSION, ENM_VERSION, TL_LIB_VERSION, TL_SPEC_VERSION, bridge_name, channel, reg_n,
           SEQ.client, alsa_port[0], alsa_port[NUM_PORTS - 1], C.ctl_path);
 
     uint64_t last_stat = now_ms();

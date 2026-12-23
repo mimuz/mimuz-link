@@ -89,6 +89,58 @@ void seqmidi_close(seqmidi_t *s)
     s->fd = -1;
 }
 
+void seqmidi_set_sysex(seqmidi_t *s, void (*cb)(int port, const uint8_t *d, size_t n, void *user), void *user)
+{
+    s->sysex_cb = cb;
+    s->sysex_user = user;
+}
+
+/* Adds a piece of SysEx read on a port; hands a whole message to the callback */
+static void sysex_feed(seqmidi_t *s, int port, const uint8_t *d, size_t n)
+{
+    if (!s->sysex_cb || port < 0 || port >= SEQMIDI_SYSEX_PORTS) { s->rx_ignored++; return; }
+    seqmidi_sx_t *x = &s->sx[port];
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = d[i];
+        if (c == 0xF0) { x->on = 1; x->over = 0; x->len = 0; }
+        if (!x->on) continue;
+        if (x->len < SEQMIDI_SYSEX_MAX) x->d[x->len++] = c;
+        else x->over = 1;
+        if (c == 0xF7) {
+            x->on = 0;
+            if (!x->over) {
+                s->rx_sysex++;
+                s->sysex_cb(port, x->d, x->len, s->sysex_user);
+            }
+        }
+    }
+}
+
+int seqmidi_write_sysex(seqmidi_t *s, int port, const uint8_t *d, size_t n)
+{
+    unsigned char buf[sizeof(struct snd_seq_event) + SEQMIDI_SYSEX_MAX] __attribute__((aligned(8)));
+    if (n > SEQMIDI_SYSEX_MAX) return -EINVAL;
+    struct snd_seq_event e;
+    memset(&e, 0, sizeof(e));
+    e.type = SNDRV_SEQ_EVENT_SYSEX;
+    e.flags = SNDRV_SEQ_EVENT_LENGTH_VARIABLE;
+    e.queue = SNDRV_SEQ_QUEUE_DIRECT;
+    e.source.client = (unsigned char)s->client;
+    e.source.port = (unsigned char)port;
+    e.dest.client = SNDRV_SEQ_ADDRESS_SUBSCRIBERS;
+    e.dest.port = SNDRV_SEQ_ADDRESS_UNKNOWN;
+    e.data.ext.len = (unsigned int)n;  /* the data follows the event in the same write */
+    memcpy(buf, &e, sizeof(e));
+    memcpy(buf + sizeof(e), d, n);
+    ssize_t w = write(s->fd, buf, sizeof(e) + n);
+    if (w != (ssize_t)(sizeof(e) + n)) {
+        s->tx_err++;
+        return w < 0 ? -errno : -EIO;
+    }
+    s->tx_events++;
+    return 0;
+}
+
 static uint8_t u7(int v)
 {
     return (uint8_t)(v & 0x7F);
@@ -185,8 +237,16 @@ int seqmidi_read_ports(seqmidi_t *s, void (*cb)(int port, const uint8_t m[3], vo
             struct snd_seq_event e;
             memcpy(&e, buf + off, sizeof(e));
             off += sizeof(e);
-            if ((e.flags & SNDRV_SEQ_EVENT_LENGTH_MASK) == SNDRV_SEQ_EVENT_LENGTH_VARIABLE)
-                off += e.data.ext.len & ~SNDRV_SEQ_EXT_MASK;  /* the payload of SysEx etc. follows the event */
+            if ((e.flags & SNDRV_SEQ_EVENT_LENGTH_MASK) == SNDRV_SEQ_EVENT_LENGTH_VARIABLE) {
+                size_t xl = e.data.ext.len & ~SNDRV_SEQ_EXT_MASK;  /* the payload of SysEx etc. follows the event */
+                if (e.type == SNDRV_SEQ_EVENT_SYSEX && off + xl <= (size_t)n) {
+                    s->rx_events++;
+                    sysex_feed(s, e.dest.port, buf + off, xl);
+                    off += xl;
+                    continue;
+                }
+                off += xl;
+            }
             s->rx_events++;
             uint8_t m[4][3];
             int k = ev_to_midi(&e, m);

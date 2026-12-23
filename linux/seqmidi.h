@@ -6,11 +6,22 @@
  * (no development package needs to be installed; this part of the kernel ABI has not changed for a long time).
  *
  * The created ports can be connected with aconnect or from a DAW, like any other MIDI device.
- * SysEx is not carried (because mimuz-link does not carry it). SysEx that is read is counted and dropped.
+ * SysEx: messages read are handed whole (F0 ... F7, assembled from the pieces ALSA may deliver them in) to the callback
+ * set with seqmidi_set_sysex, if any, and counted and dropped otherwise; seqmidi_write_sysex sends one. mimuz-link uses
+ * SysEx only between the computer and the bridge (inquiries and config commands); it carries none over the radio.
  */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+
+#define SEQMIDI_SYSEX_MAX 512   /* longest SysEx message handed to the callback (longer ones are dropped) */
+#define SEQMIDI_SYSEX_PORTS 16  /* ports whose SysEx is assembled (port numbers 0-15) */
+
+typedef struct {
+    uint8_t d[SEQMIDI_SYSEX_MAX];
+    size_t len;
+    int on, over;
+} seqmidi_sx_t;
 
 typedef struct {
     int fd;
@@ -20,6 +31,10 @@ typedef struct {
     uint32_t rx_ignored;   /* events that do not become a MIDI message (SysEx, etc.) */
     uint32_t tx_events;    /* events written */
     uint32_t tx_err;       /* number that could not be written (the queue was full) */
+    uint32_t rx_sysex;     /* SysEx messages handed to the callback */
+    void (*sysex_cb)(int port, const uint8_t *d, size_t n, void *user);
+    void *sysex_user;
+    seqmidi_sx_t sx[SEQMIDI_SYSEX_PORTS];
 } seqmidi_t;
 
 /* Creates a client and a port. 0 = success, negative = -errno */
@@ -40,3 +55,8 @@ int seqmidi_read_ports(seqmidi_t *s, void (*cb)(int port, const uint8_t m[3], vo
 int seqmidi_write(seqmidi_t *s, const uint8_t m[3]);
 /* Sends from the given port */
 int seqmidi_write_port(seqmidi_t *s, int port, const uint8_t m[3]);
+/* SysEx read on a port (F0 ... F7, whole) goes to cb from seqmidi_read / seqmidi_read_ports */
+void seqmidi_set_sysex(seqmidi_t *s, void (*cb)(int port, const uint8_t *d, size_t n, void *user), void *user);
+/* Sends one SysEx message (F0 ... F7) from the given port to its subscribers. Never waits: when the queue is full, it is
+ * not sent (-EAGAIN). 0 = success */
+int seqmidi_write_sysex(seqmidi_t *s, int port, const uint8_t *d, size_t n);
