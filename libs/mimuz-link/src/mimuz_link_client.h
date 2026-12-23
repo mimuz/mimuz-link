@@ -287,6 +287,7 @@ static void radioRestart(bool withWifi) {
     esp_now_peer_info_t pi = {};
     memcpy(pi.peer_addr, peerMac, 6);
     pi.ifidx = WIFI_IF_STA;
+    enm_peer_crypt(pi);
     esp_now_add_peer(&pi);
     enm_apply_rate(peerMac, rateIdx);
   }
@@ -693,6 +694,7 @@ static int bridgeConnect() {
     esp_now_peer_info_t pi = {};
     memcpy(pi.peer_addr, peerMac, 6);
     pi.ifidx = WIFI_IF_STA;
+    enm_peer_crypt(pi);
     if (esp_now_add_peer(&pi) != ESP_OK) return 0;
     enm_apply_rate(peerMac, rateIdx);
     paired = true;
@@ -1084,6 +1086,9 @@ static void printStats(Print &o) {
   o.printf("name=%s mode=%s rate=%s connected=%d port=%d ch=%d rssi=%d sendErr=%lu macFail=%lu evDrop=%lu\n", devName,
            mode == MODE_ESPNOW ? "ESP-NOW" : "BLE", enm_rate_name(rateIdx), (int)connected, myPort + 1, bridgeCh, lastRssi,
            (unsigned long)sendErr, (unsigned long)sendFail, (unsigned long)evDrop);
+#if defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  if (mode == MODE_ESPNOW) mltl_print_stats(o);
+#endif
   if (mode == MODE_BLE)
     o.printf("BLE conn=%d interval=%.2fms mtu=%u packets=%lu msgs=%lu retry=%lu drop=%lu\n", bleConn, bleItvl * 1.25, bleMtu,
              (unsigned long)blePk, (unsigned long)bleMsgs, (unsigned long)bleRetry, (unsigned long)bleDrop);
@@ -1293,7 +1298,7 @@ static void cmdPrintSettings(Print &o) {
 static void cmdExec(const Cmd &c, Print &o) {
   if (cmdIs(c, "info")) {
     o.printf("@%s ok name=%s kind=client model=%s fw=%s transport=%s connected=%d port=%d radio_channel=%u bridge=%02X:%02X:%02X:%02X:%02X:%02X awake_max_ms=%lu label=%s\n", c.id,
-             devName, devModel, MIMUZ_LINK_VERSION, mode == MODE_ESPNOW ? "espnow" : "ble", (int)isConnected(), myPort + 1, bridgeCh, peerMac[0],
+             devName, devModel, MIMUZ_LINK_VERSION, mode == MODE_ESPNOW ? (strcmp(MLINK_TRANSPORT_NAME, "esp-now") ? "talink" : "espnow") : "ble", (int)isConnected(), myPort + 1, bridgeCh, peerMac[0],
              peerMac[1], peerMac[2], peerMac[3], peerMac[4], peerMac[5], (unsigned long)awakeMaxMs, label);
   } else if (cmdIs(c, "get")) {
     if (c.argc == 1) {
@@ -1375,6 +1380,56 @@ static void cmdExec(const Cmd &c, Print &o) {
     o.printf("@%s ok", c.id);
     cmdPrintSettings(o);
     o.print("\n");
+  } else if (cmdIs(c, "stat")) {  // stat [tl|tlp|tlev]: counters in one line (also through the bridge, for a client far away)
+#if defined(MIMUZ_LINK_TRANSPORT_TALINK)
+    if (c.argc > 1 && !strcmp(c.argv[1], "tl")) {
+      tl_stats_t s;
+      tl_get_stats(&s);
+      tl_esp32_stats_t h;
+      tl_esp32_get_stats(&h);
+      o.printf("@%s ok tx=%lu retry=%lu deliv=%lu noack=%lu txfail=%lu rx=%lu dup=%lu full=%lu rej=%lu/%lu drv_err=%lu stall=%lu clk=%lu\n",
+               c.id, (unsigned long)s.tx_data, (unsigned long)s.tx_retry, (unsigned long)s.res_delivered,
+               (unsigned long)s.res_no_ack, (unsigned long)s.res_tx_fail, (unsigned long)s.rx_data, (unsigned long)s.rx_dup,
+               (unsigned long)(s.full_window + s.full_pool), (unsigned long)mltlRejFull, (unsigned long)mltlRejTx,
+               (unsigned long)h.tx_api_err, (unsigned long)mltlStall, (unsigned long)(s.clock_back + h.clock_back));
+      return;
+    }
+    if (c.argc > 1 && !strcmp(c.argv[1], "tlrx")) {  // what the transport received and dropped (for debugging)
+      tl_stats_t s;
+      tl_get_stats(&s);
+      tl_esp32_stats_t h;
+      tl_esp32_get_stats(&h);
+      o.printf("@%s ok rx_data=%lu rx_ack=%lu rx_ctrl=%lu drop_hdr=%lu drop_net=%lu drop_dst=%lu tx_ack=%lu tx_err=%lu "
+               "hal_rx=%lu hal_txok=%lu hal_txfail=%lu hal_apierr=%lu hal_down=%lu nonode=%lu nomatch=%lu ackseq=%u slotseq=%u noack_dt=%lu early=%lu lagmax=%lu late_age=%lu\n",
+               c.id, (unsigned long)s.rx_data, (unsigned long)s.rx_ack, (unsigned long)s.rx_ctrl,
+               (unsigned long)s.rx_drop_hdr, (unsigned long)s.rx_drop_net, (unsigned long)s.rx_drop_dst,
+               (unsigned long)s.tx_ack, (unsigned long)s.tx_err, (unsigned long)h.rx_frames, (unsigned long)h.tx_ok,
+               (unsigned long)h.tx_fail, (unsigned long)h.tx_api_err, (unsigned long)h.tx_down,
+               (unsigned long)s.rx_ack_nonode, (unsigned long)s.rx_ack_nomatch, (unsigned)s.dbg_ack_seq, (unsigned)s.dbg_slot_seq,
+               (unsigned long)s.dbg_noack_dt, (unsigned long)s.dbg_retry_early, (unsigned long)s.dbg_lag_max, (unsigned long)s.dbg_late_age);
+      return;
+    }
+    if (c.argc > 1 && !strcmp(c.argv[1], "tlp")) {  // the link to the bridge, seen from this client
+      const uint8_t *m = mltl_first_peer();
+      o.printf("@%s ok", c.id);
+      if (m) mltl_peer_fields(o, m);
+      else o.print(" peer=none");
+      o.print("\n");
+      return;
+    }
+    if (c.argc > 1 && !strcmp(c.argv[1], "tlev")) {  // the newest events of the transport
+      o.printf("@%s ok refused=%lu", c.id, (unsigned long)mltlRefused);
+      mltl_print_events(o, 8);
+      o.print("\n");
+      return;
+    }
+#endif
+    o.printf("@%s ok up=%lu heap=%u minheap=%u rssi=%d sendErr=%lu macFail=%lu txMsgs=%lu txPkts=%lu noMemRetry=%lu dropped=%lu restarts=%lu/%lu dup=%lu rr=%d\n",
+             c.id, (unsigned long)(millis() / 1000), (unsigned)esp_get_free_heap_size(),
+             (unsigned)esp_get_minimum_free_heap_size(), lastRssi, (unsigned long)sendErr, (unsigned long)sendFail,
+             (unsigned long)c6TxMsgs, (unsigned long)c6TxPackets, (unsigned long)c6TxRetry, (unsigned long)c6TxDrop,
+             (unsigned long)stallRestarts, (unsigned long)wifiRestarts, (unsigned long)rxPktDup,
+             (int)esp_reset_reason());
   } else if (cmdIs(c, "unpair")) {  // erase the registration with the bridge and restart
     bridgeForget();
     cmdPendingRestart = BOOT_AUTO + 1;

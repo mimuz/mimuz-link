@@ -9,7 +9,7 @@
     "release": "sh ./web/firmware/release.sh",
     "start": "cd ./web && npm start",
     "server": "cd ./web && npm install --omit=dev --no-audit --no-fund && (npx --yes pm2 delete mimuz-link-console || true) && npx --yes pm2 start ./app.mjs --name mimuz-link-console",
-    "version": "node ./web/firmware/sync-version.mjs && git add libs/mimuz-link/library.properties libs/mimuz-link/src/mimuz_link_proto.h web/package.json web/package-lock.json"
+    "version": "node ./web/firmware/sync-version.mjs && git add libs/mimuz-link/library.properties libs/mimuz-link/src/mimuz_link_wire.h web/package.json web/package-lock.json"
   },
   "author": "D.F.Mac. @TripArts Music",
   "license": "MIT"

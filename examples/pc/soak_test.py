@@ -10,6 +10,8 @@
 #  - 2026/11/21 : Start Writing
 #  - 2026/11/21 : Record heap and recovery counters; reopen MIDI ports after a bridge restart
 #  - 2026/11/22 : Time round trips with mlping (C, CoreMIDI) instead of Python threads; record the radio channel
+#  - 2026/12/20 : Client statistics through the bridge (--relay-stat, for a client without USB); the experimental
+#                 transport's statistics line of the bridge
 #
 """Long-running stability test for mimuz-link with several clients connected.
 
@@ -76,7 +78,48 @@ def bridge_state(path):
         m = re.search(pat, out)
         if m:
             stats[key] = int(m.group(1))
+    m = re.search(r"^tl: (.*)$", out, re.M)  # the experimental transport (mimuz_link_tl.h)
+    if m:
+        stats["tl"] = dict(x.split("=", 1) for x in m.group(1).split() if "=" in x)
+    m = re.search(r"^tl2: (.*)$", out, re.M)
+    if m:
+        stats["tl2"] = m.group(1)
+    peers = [dict(x.split("=", 1) for x in ln.split() if "=" in x) for ln in re.findall(r"^tlp: (.*)$", out, re.M)]
+    if peers:
+        stats["tlp"] = {p.get("mac", "?"): p for p in peers}  # the bridge's link to each client
     return ports, stats, ("SERIAL_ERROR" in out)
+
+
+def relay_stats(path, nums, tl):
+    """Statistics of the clients on the given ports, through the bridge ("port <n> stat"); works for a client without USB."""
+    cmds = []
+    for n in nums:
+        cmds.append(f"@s{n} port {n} stat\n")
+        if tl:
+            cmds.append(f"@t{n} port {n} stat tl\n")
+            cmds.append(f"@p{n} port {n} stat tlp\n")
+            cmds.append(f"@e{n} port {n} stat tlev\n")
+    out = read_serial(path, cmds, wait=1.8 + (1.2 if tl else 0))
+    res = {}
+    for ln in out.splitlines():
+        m = re.match(r"@([stpe])(\d+) (ok|err) ?(.*)$", ln.strip())
+        if not m:
+            continue
+        d = res.setdefault(m.group(2), {})
+        if m.group(3) == "err":
+            d["err" if m.group(1) == "s" else "tl_err"] = m.group(4)
+            continue
+        if m.group(1) == "e":
+            d["tlev"] = m.group(4)  # "refused=.. n=<total> <t_s>:<event>:<value> ..."
+            continue
+        f = dict(x.split("=", 1) for x in m.group(4).split() if "=" in x)
+        if m.group(1) == "t":
+            d["tl"] = f
+        elif m.group(1) == "p":
+            d["tlp"] = f
+        else:
+            d.update(f)
+    return res
 
 
 def client_state(path):
@@ -104,6 +147,7 @@ def main():
     ap.add_argument("--burst-every", type=int, default=15)
     ap.add_argument("--client-serial", default="", help="comma-separated client serial ports to read statistics from")
     ap.add_argument("--log", required=True)
+    ap.add_argument("--relay-stat", action="store_true", help="also read the clients' statistics through the bridge")
     a = ap.parse_args()
 
     now = datetime.datetime.now()
@@ -200,6 +244,8 @@ def main():
         rec["bridge_stats"] = stats
         rec["bridge_serial_error"] = err
         rec["clients"] = {c: client_state(c) for c in clients}
+        if a.relay_stat:
+            rec["relay"] = relay_stats(a.bridge, sorted(ports, key=int), "tl" in stats)
         up = stats.get("uptime")
         if up is not None and last_uptime is not None and up < last_uptime:
             rec["bridge_restarted"] = True

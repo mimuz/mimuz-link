@@ -310,7 +310,7 @@ Define before the include, or with arduino-cli `--build-property "compiler.cpp.e
 | `MIMUZ_BRIDGE_NAME_PREFIX` | bridge | USB device name prefix (default `"mi:muz:bridgeESPS3"`). Applications find bridges by this name. |
 | `MIMUZ_BRIDGE_USB_PID` | bridge | USB product ID (default `0x8057`, experimental). |
 
-`MIMUZ_LINK_VERSION` (in `mimuz_link_proto.h`) holds the library version, e.g. `"0.1.3"`.
+`MIMUZ_LINK_VERSION` (in `mimuz_link_wire.h`) holds the library version, e.g. `"0.1.3"`.
 
 ## Board settings
 

@@ -319,6 +319,7 @@ static bool addPeer(const uint8_t *mac) {
   esp_now_peer_info_t pi = {};
   memcpy(pi.peer_addr, mac, 6);
   pi.ifidx = WIFI_IF_STA;
+  enm_peer_crypt(pi);
   return esp_now_add_peer(&pi) == ESP_OK;
 }
 static void sxNotifyPort(int port);  // tells the PC that a port's client changed (see the SysEx section)
@@ -376,7 +377,7 @@ static int portAssign(const uint8_t *mac, uint8_t rate) {
 static void portFree(int i, const char *why) {
   if (!ports[i].active) return;
   ports[i].active = false;
-  esp_now_del_peer(ports[i].mac);
+  if (!enm_enc_keep(ports[i].mac)) esp_now_del_peer(ports[i].mac);
   evlog("port %d freed (%s) " MACSTR_, i + 1, why, MAC2STR_(ports[i].mac));
   sxNotifyPort(i);
 }
@@ -386,7 +387,7 @@ static uint8_t tmpMac[6];
 static bool tmpValid = false;
 static void sendTo(const uint8_t *mac, const enm_pkt_t &p) {
   if (!esp_now_is_peer_exist(mac)) {
-    if (tmpValid && portFind(tmpMac) < 0) esp_now_del_peer(tmpMac);
+    if (tmpValid && portFind(tmpMac) < 0 && !enm_enc_keep(tmpMac)) esp_now_del_peer(tmpMac);
     tmpValid = addPeer(mac);
     memcpy(tmpMac, mac, 6);
   }
@@ -1227,6 +1228,7 @@ static void radioRestart(uint8_t level) {
   esp_now_init();
   esp_now_register_recv_cb(onRecv);
   esp_now_register_send_cb(onSent);
+  enm_enc_add_peers();
   enm_radio_unblock();
   tmpValid = false;
   for (int i = 0; i < NUM_PORTS; i++) {
@@ -1842,9 +1844,22 @@ static void printStats(Print &o) {
   hTxAir.print(o, "tx radio->done ");
   o.printf("tx: parallel=%u sendLock=%u inflightPeak=%lu | config relay resends=%lu\n", txParallel ? 1 : 0, enmSendLock ? 1 : 0,
            (unsigned long)txInflightPeak, (unsigned long)relayResends);
+#if defined(MLINK_ESPNOW_ENCRYPT) && !defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  {
+    esp_now_peer_num_t pn = {};
+    esp_now_get_peer_num(&pn);
+    esp_now_peer_info_t pi = {};
+    bool enc = esp_now_get_peer(ENM_ENC_PEERS[0], &pi) == ESP_OK && pi.encrypt;
+    o.printf("espnow encrypt (test): addErr=0x%x peers=%d encrypted=%d first_peer_encrypted=%d\n", (unsigned)enmEncAddErr,
+             pn.total_num, pn.encrypt_num, (int)enc);
+  }
+#endif
   o.printf("radio stall: espnowRestarts=%lu wifiRestarts=%lu driverReinits=%lu stallReboots=%lu | duplicate packets dropped=%lu\n",
            (unsigned long)stallRestarts, (unsigned long)wifiRestarts, (unsigned long)driverReinits, (unsigned long)stallReboots,
            (unsigned long)rxPktDup);
+#if defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  mltl_print_stats(o);
+#endif
   o.printf("heap: free=%u min=%u largest=%u | internal free=%u min=%u largest=%u | uptime=%lus | temp=%.1fC\n",
            (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(),
            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -2195,6 +2210,7 @@ static void begin() {
   esp_now_init();
   esp_now_register_recv_cb(onRecv);
   esp_now_register_send_cb(onSent);
+  enm_enc_add_peers();
 
   // The Wi-Fi task runs on core0. Forwarding tasks run on core1 at high priority
   xTaskCreatePinnedToCore(fwdTask, "mlink_fwd", 4096, NULL, 20, NULL, 1);

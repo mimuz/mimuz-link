@@ -8,11 +8,12 @@
  ver. history
 
  - 2026/11/22 : Start Writing
+ - 2026/12/23 : MIMUZ_LINK_VERSION moved to mimuz_link_wire.h
 
 */
 // The version is kept in the top package.json and in the git tag v<version>; "npm version <new>" changes package.json,
 // runs this script (the "version" script), and then commits and tags. This script writes the same version into:
-//   - libs/mimuz-link/src/mimuz_link_proto.h   MIMUZ_LINK_VERSION (what the firmware reports in "info")
+//   - libs/mimuz-link/src/mimuz_link_wire.h    MIMUZ_LINK_VERSION (what the firmware reports in "info")
 //   - libs/mimuz-link/library.properties       version (Arduino library)
 //   - web/package.json                 version (and its package-lock.json)
 // usage: node web/firmware/sync-version.mjs [--check]   (--check: only report differences, exit 1 if any)
@@ -25,7 +26,7 @@ const { version } = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 
 const check = process.argv.includes('--check');
 
 const targets = [
-  { file: 'libs/mimuz-link/src/mimuz_link_proto.h', re: /^(#define MIMUZ_LINK_VERSION ")([^"]*)(")/m },
+  { file: 'libs/mimuz-link/src/mimuz_link_wire.h', re: /^(#define MIMUZ_LINK_VERSION ")([^"]*)(")/m },
   { file: 'libs/mimuz-link/library.properties', re: /^(version=)(.*)()$/m },
   { file: 'web/package.json', re: /^(  "version": ")([^"]*)(")/m },
 ];
