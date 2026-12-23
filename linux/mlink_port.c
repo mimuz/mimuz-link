@@ -9,9 +9,10 @@
  *   sudo ./mlink-port <if> [options]
  *     --pair           Pair (search ch 1-13 for a bridge; do it right next to the bridge). The result is saved in the
  *                      state file
- *     --state FILE     State file (default /var/lib/mimuz-link/port-<if>.conf): the bridge MAC, channel, and label
+ *     --state FILE     State file (default /var/lib/mimuz-link/port-<if>.conf): the bridge MAC, channel, label,
+ *                      receive channels and Note On age. The application area is kept beside it (<state file>.app)
  *     --label NAME     Label (the name shown in the bridge's port list; saved)
- *     --listen MASK    MIDI channels to receive from other clients (16 bits, hex; ffff = OMNI, default 0)
+ *     --listen MASK    MIDI channels to receive from other clients (16 bits, hex; ffff = OMNI, default 0; saved)
  *     --model NAME     Device model (default linux)
  *     --prefix NAME    First part of the device name (default mi:muz:linux, up to 19 characters).
  *                      Name = prefix + "-" + 11 characters made from the MAC
@@ -38,7 +39,10 @@
  *   - KEEPALIVE: after 5 seconds without sending (300 ms right after an undelivered send). After 3 failures in a row,
  *     search again
  *   - CH_SWITCH: wait 40 ms, then move to the announced channel
- *   - Config command relay (PKT_CMD): the Linux version has no config commands, so it replies unknown_command
+ *   - Config commands relayed by the bridge (PKT_CMD, "port <n> ..." on the bridge): info, get, set (rx_channels,
+ *     noteon_max_age_ms, label; model and phy_rate are read only), reset, unpair (erases the registration and exits;
+ *     pair again with --pair), awake (a Linux port never sleeps: awake_max_ms=0), stat, and app (the application
+ *     area, 1024 bytes, as on the ESP32 client; saved by "app flush"). Others: err unknown_command
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -63,6 +67,8 @@
 #define RETRIES 3       /* ta-link resend count (MLTL_RETRIES in mimuz_link_tl.h) */
 #define TXQ_LEN 512
 #define TAG_MIDI 0x80000000u
+#define APP_SIZE 1024   /* application area (MIMUZ_LINK_APP_SIZE of the ESP32 client) */
+#define APP_CHUNK 64    /* bytes in one "app read" / "app write" */
 
 
 /* ---- Settings and state ---- */
@@ -73,12 +79,19 @@ static struct {
     char model[ENM_MODEL_MAX + 1];
     char prefix[24];
     uint16_t listen;
+    bool listen_given;
     uint8_t rate;
     bool verbose;
 } C = {.model = "linux", .prefix = "mi:muz:linux", .rate = ENM_RATE_DEFAULT};
 
 static uint8_t bridge[6];
 static uint8_t bridge_ch;   /* 0 = not registered */
+static uint8_t my_port;     /* bridge port 1-8 while connected */
+static uint16_t noteon_max_age_ms = ENM_NOTEON_MAX_AGE_MS;
+static bool unpair_req;     /* "unpair": exit after the reply has gone */
+static uint8_t app_buf[APP_SIZE];
+static bool app_unsaved;
+static char app_path[300];
 static char dev_name[ENM_DEVNAME_MAX + 1];
 static seqmidi_t SEQ;
 static int wake_fd = -1;
@@ -176,6 +189,8 @@ static void state_load(void)
             for (int i = 0; i < 6; i++) bridge[i] = (uint8_t)v[i];
         else if (sscanf(line, "ch=%u", &ch) == 1 && ch >= 1 && ch <= 13) bridge_ch = (uint8_t)ch;
         else if (sscanf(line, "label=%63s", s) == 1 && !C.label[0] && enm_label_valid(s)) snprintf(C.label, sizeof(C.label), "%.30s", s);
+        else if (sscanf(line, "listen=%x", &ch) == 1 && !C.listen_given) C.listen = (uint16_t)ch;
+        else if (sscanf(line, "noteon_max_age_ms=%u", &ch) == 1 && ch <= 2000) noteon_max_age_ms = (uint16_t)ch;
     }
     fclose(f);
 }
@@ -198,6 +213,7 @@ static void state_save(void)
         fprintf(f, "radio=%s\n", enm_radio_name(ENM_RADIO_TALINK));  /* the radio the bridge was paired on (Linux: ta-link only) */
     }
     if (C.label[0]) fprintf(f, "label=%s\n", C.label);
+    fprintf(f, "listen=%04x\nnoteon_max_age_ms=%u\n", C.listen, noteon_max_age_ms);
     fclose(f);
     rename(tmp, C.state_path);
 }
@@ -413,6 +429,7 @@ static int try_connect_on(uint8_t ch, int wait_ms)
     rx_pkt_cnt = 0;
     fail_streak = 0;
     connected = true;
+    my_port = (uint8_t)(hs_aux + 1);
     pthread_mutex_unlock(&M);
     logf_("connected: bridge %02x:%02x:%02x:%02x:%02x:%02x, ch %u -> port %u", bridge[0], bridge[1], bridge[2], bridge[3], bridge[4], bridge[5],
           bridge_ch, hs_aux + 1);
@@ -499,7 +516,7 @@ static void tx_pump(void)
     while (n < ENM_BATCH_MAX && txq_tail != txq_head) {
         txq_ent_t *e = &txq[txq_tail % TXQ_LEN];
         txq_tail++;
-        if (enm_is_note_on(e->m) && t - e->t_enq > (uint64_t)ENM_NOTEON_MAX_AGE_MS * 1000) { ST.noteon_expired++; continue; }
+        if (enm_is_note_on(e->m) && noteon_max_age_ms && t - e->t_enq > (uint64_t)noteon_max_age_ms * 1000) { ST.noteon_expired++; continue; }
         if (!n) first_enq = e->t_enq;
         memcpy(tx_buf + ENM_HDR_LEN + 3 * n, e->m, 3);
         n++;
@@ -553,6 +570,156 @@ static void send_label(void)
     }
 }
 
+/* ---- Config commands relayed by the bridge (main thread) ---- */
+static void app_load(void)
+{
+    FILE *f = fopen(app_path, "rb");
+    if (!f) return;  /* never written: zeros */
+    if (fread(app_buf, 1, APP_SIZE, f) < APP_SIZE) { /* a short file: the rest stays zero */ }
+    fclose(f);
+}
+
+static bool app_save(void)
+{
+    char tmp[310];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", app_path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return false;
+    bool ok = fwrite(app_buf, 1, APP_SIZE, f) == APP_SIZE;
+    ok &= fclose(f) == 0;
+    if (ok) ok = rename(tmp, app_path) == 0;
+    if (ok) app_unsaved = false;
+    return ok;
+}
+
+static bool parse_uint(const char *str, uint32_t *v)
+{
+    char *e;
+    *v = (uint32_t)strtoul(str, &e, 0);
+    return e != str && *e == 0;
+}
+
+static int hex_digit(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static void send_subscribe(void)
+{
+    enm_pkt_t sp;
+    enm_pkt_init(&sp, PKT_SUBSCRIBE);
+    sp.aux = C.listen;
+    sp.len = 0;
+    send_ctl(&sp);
+}
+
+/* Runs "<id> <command> ..." and writes the one-line reply into out */
+static void cmd_run(char *line, char *out, size_t on)
+{
+    char *argv[10], *save = NULL;
+    const char *id = NULL;
+    int argc = 0;
+    for (char *t = strtok_r(line, " \t", &save); t; t = strtok_r(NULL, " \t", &save)) {
+        if (!id) id = t;
+        else if (argc < 10) argv[argc++] = t;
+    }
+    if (!id) id = "";
+    if (!argc) { snprintf(out, on, "@%s err empty", id); return; }
+    const char *c = argv[0];
+    uint32_t v, off;
+    if (!strcmp(c, "info")) {
+        snprintf(out, on, "@%s ok name=%s kind=client model=%s fw=%s transport=talink connected=1 port=%u radio_channel=%u "
+                 "bridge=%02X:%02X:%02X:%02X:%02X:%02X awake_max_ms=0 radio=talink talink=%s talink_spec=%s talink_wire=%d paired_via=talink label=%s",
+                 id, dev_name, C.model, MIMUZ_LINK_VERSION, my_port, bridge_ch, bridge[0], bridge[1], bridge[2], bridge[3], bridge[4], bridge[5],
+                 TL_LIB_VERSION, TL_SPEC_VERSION, TL_VERSION, C.label);
+    } else if (!strcmp(c, "get")) {
+        const char *k = argc > 1 ? argv[1] : "";
+        if (!*k) snprintf(out, on, "@%s ok rx_channels=0x%04X noteon_max_age_ms=%u phy_rate=%u label=%s", id, C.listen, noteon_max_age_ms, C.rate, C.label);
+        else if (!strcmp(k, "rx_channels")) snprintf(out, on, "@%s ok rx_channels=0x%04X", id, C.listen);
+        else if (!strcmp(k, "noteon_max_age_ms")) snprintf(out, on, "@%s ok noteon_max_age_ms=%u", id, noteon_max_age_ms);
+        else if (!strcmp(k, "phy_rate")) snprintf(out, on, "@%s ok phy_rate=%u", id, C.rate);
+        else if (!strcmp(k, "label")) snprintf(out, on, "@%s ok label=%s", id, C.label);
+        else if (!strcmp(k, "model")) snprintf(out, on, "@%s ok model=%s", id, C.model);
+        else snprintf(out, on, "@%s err unknown_key", id);
+    } else if (!strcmp(c, "set")) {
+        if (argc < 3) { snprintf(out, on, "@%s err usage:set_<key>_<value>", id); return; }
+        const char *k = argv[1], *a = argv[2];
+        if (!strcmp(k, "rx_channels")) {
+            if (!strcmp(a, "omni")) v = 0xFFFF;
+            else if (!strcmp(a, "none")) v = 0;
+            else if (!parse_uint(a, &v) || v > 0xFFFF) { snprintf(out, on, "@%s err bad_value", id); return; }
+            C.listen = (uint16_t)v;
+            state_save();
+            send_subscribe();
+            snprintf(out, on, "@%s ok rx_channels=0x%04X", id, C.listen);
+        } else if (!strcmp(k, "noteon_max_age_ms")) {
+            if (!parse_uint(a, &v) || v > 2000) { snprintf(out, on, "@%s err bad_value", id); return; }
+            noteon_max_age_ms = (uint16_t)v;
+            state_save();
+            snprintf(out, on, "@%s ok noteon_max_age_ms=%u", id, noteon_max_age_ms);
+        } else if (!strcmp(k, "label")) {  /* "-" clears it */
+            const char *l = strcmp(a, "-") ? a : "";
+            if (!enm_label_valid(l)) { snprintf(out, on, "@%s err bad_value:up_to_30_of_A-Z_a-z_0-9_-_.", id); return; }
+            snprintf(C.label, sizeof(C.label), "%s", l);
+            state_save();
+            pthread_mutex_lock(&M);
+            label_dirty = true;  /* told to the bridge */
+            pthread_mutex_unlock(&M);
+            snprintf(out, on, "@%s ok label=%s", id, C.label);
+        } else if (!strcmp(k, "phy_rate") || !strcmp(k, "model")) snprintf(out, on, "@%s err read_only", id);  /* rate: --rate */
+        else snprintf(out, on, "@%s err unknown_key", id);
+    } else if (!strcmp(c, "reset")) {  /* settings back to their defaults (label, registration and application area kept) */
+        C.listen = 0;
+        noteon_max_age_ms = ENM_NOTEON_MAX_AGE_MS;
+        state_save();
+        send_subscribe();
+        snprintf(out, on, "@%s ok rx_channels=0x%04X noteon_max_age_ms=%u phy_rate=%u label=%s", id, C.listen, noteon_max_age_ms, C.rate, C.label);
+    } else if (!strcmp(c, "unpair")) {
+        unpair_req = true;
+        snprintf(out, on, "@%s ok restarting", id);
+    } else if (!strcmp(c, "awake")) {
+        if (argc > 1 && (!parse_uint(argv[1], &v) || v)) { snprintf(out, on, "@%s err not_allowed", id); return; }
+        snprintf(out, on, "@%s ok awake_ms=0 awake_max_ms=0 idle_sleep_ms=0", id);
+    } else if (!strcmp(c, "stat")) {
+        snprintf(out, on, "@%s ok midi_in=%u midi_out=%u tx_pkts=%u tx_fail=%u txq_drop=%u noteon_expired=%u", id, ST.midi_in, ST.midi_out,
+                 ST.tx_pkts, ST.tx_fail, ST.txq_drop, ST.noteon_expired);
+    } else if (!strcmp(c, "app")) {
+        const char *sub = argc > 1 ? argv[1] : "";
+        if (!*sub) snprintf(out, on, "@%s ok size=%u chunk=%u unsaved=%u", id, APP_SIZE, APP_CHUNK, app_unsaved ? 1 : 0);
+        else if (!strcmp(sub, "read")) {
+            if (argc != 4) { snprintf(out, on, "@%s err usage:app_read_<offset>_<length>", id); return; }
+            if (!parse_uint(argv[2], &off) || !parse_uint(argv[3], &v) || v < 1 || v > APP_CHUNK) { snprintf(out, on, "@%s err bad_value", id); return; }
+            if (off + v > APP_SIZE) { snprintf(out, on, "@%s err bad_range", id); return; }
+            int at = snprintf(out, on, "@%s ok offset=%u length=%u data=", id, off, v);
+            for (uint32_t i = 0; i < v && at + 3 < (int)on; i++) at += snprintf(out + at, on - (size_t)at, "%02X", app_buf[off + i]);
+        } else if (!strcmp(sub, "write")) {
+            if (argc != 4) { snprintf(out, on, "@%s err usage:app_write_<offset>_<hex>", id); return; }
+            size_t hl = strlen(argv[3]);
+            if (!parse_uint(argv[2], &off) || hl < 2 || (hl & 1) || hl > 2 * APP_CHUNK) { snprintf(out, on, "@%s err bad_value", id); return; }
+            uint32_t n = (uint32_t)(hl / 2);
+            if (off + n > APP_SIZE) { snprintf(out, on, "@%s err bad_range", id); return; }
+            uint8_t b[APP_CHUNK];
+            for (uint32_t i = 0; i < n; i++) {
+                int hi = hex_digit(argv[3][2 * i]), lo = hex_digit(argv[3][2 * i + 1]);
+                if (hi < 0 || lo < 0) { snprintf(out, on, "@%s err bad_value", id); return; }
+                b[i] = (uint8_t)(hi << 4 | lo);
+            }
+            if (memcmp(app_buf + off, b, n)) {
+                memcpy(app_buf + off, b, n);
+                app_unsaved = true;
+            }
+            snprintf(out, on, "@%s ok offset=%u length=%u", id, off, n);
+        } else if (!strcmp(sub, "clear")) {
+            memset(app_buf, 0, sizeof(app_buf));
+            app_unsaved = true;
+            snprintf(out, on, "@%s ok size=%u", id, APP_SIZE);
+        } else if (!strcmp(sub, "flush")) {
+            if (app_unsaved && !app_save()) { snprintf(out, on, "@%s err save_failed", id); return; }
+            snprintf(out, on, "@%s ok unsaved=0", id);
+        } else snprintf(out, on, "@%s err usage:app_[read|write|clear|flush]", id);
+    } else snprintf(out, on, "@%s err unknown_command", id);
+}
+
 static void relay_reply(void)
 {
     static uint16_t done_seq;
@@ -568,12 +735,12 @@ static void relay_reply(void)
     pthread_mutex_unlock(&M);
     bool again = have_done && sq == done_seq && tus == done_tus;
     if (!again) {
-        /* "@<id> <command> ...": take out the id and reply unknown_command (the Linux version has no config commands) */
-        const char *l = line[0] == '@' ? line + 1 : line;
-        char id[32] = "";
-        sscanf(l, "%31s", id);
+        /* "@<id> <command> ...": run it once (a resend with the same seq and t_us gets the same reply again) */
+        char *l = line[0] == '@' ? line + 1 : line;
         char *text = (char *)rbuf + ENM_HDR_LEN;
-        int len = snprintf(text, ENM_CMD_TEXT_MAX + 1, "@%s err unknown_command", id);
+        char r[512];  /* a reply longer than ENM_CMD_TEXT_MAX is cut, as on the ESP32 client */
+        cmd_run(l, r, sizeof(r));
+        int len = snprintf(text, ENM_CMD_TEXT_MAX + 1, "%s", r);
         if (len > ENM_CMD_TEXT_MAX) len = ENM_CMD_TEXT_MAX;
         enm_pkt_t h;
         enm_pkt_init(&h, PKT_CMD_REPLY);
@@ -582,7 +749,7 @@ static void relay_reply(void)
         rlen = (size_t)len;
         done_seq = sq; done_tus = tus; have_done = true;
         ST.cmd_relayed++;
-        if (C.verbose) logf_("relayed command '%s' -> unknown_command", line);
+        if (C.verbose) logf_("relayed command '%s' -> '%.*s'", line, len, text);
     }
     send_pkt(bridge, rbuf, ENM_HDR_LEN + rlen, 0);
     pthread_mutex_lock(&M);
@@ -744,7 +911,7 @@ int main(int argc, char **argv)
             if (!enm_model_valid(v)) { fprintf(stderr, "the model must be up to %d characters of A-Z a-z 0-9 - _ .\n", ENM_MODEL_MAX); return 2; }
             snprintf(C.model, sizeof(C.model), "%.16s", v); i++;
         } else if (!strcmp(a, "--prefix")) { snprintf(C.prefix, sizeof(C.prefix), "%s", v); i++; }
-        else if (!strcmp(a, "--listen")) { C.listen = (uint16_t)strtoul(v, NULL, 16); i++; }
+        else if (!strcmp(a, "--listen")) { C.listen = (uint16_t)strtoul(v, NULL, 16); C.listen_given = true; i++; }
         else if (!strcmp(a, "--rate")) { C.rate = (uint8_t)atoi(v); i++; }
         else if (!strcmp(a, "--tack")) { cfg.tack_us = (uint32_t)atol(v); i++; }
         else if (!strcmp(a, "--rt")) { o.rt_prio = atoi(v); i++; }
@@ -756,7 +923,9 @@ int main(int argc, char **argv)
     o.tx_rate_500k = enm_rate_500k(C.rate);
     bool label_given = C.label[0] != 0;
     state_load();
-    if (label_given) state_save();
+    if (label_given || C.listen_given) state_save();
+    snprintf(app_path, sizeof(app_path), "%s.app", C.state_path);
+    app_load();
     if (!bridge_ch && !pair) { fprintf(stderr, "no bridge registered; pair with --pair (right next to the bridge)\n"); return 1; }
 
     int e = seqmidi_open(&SEQ, "mimuz-link", "mimuz-link port");
@@ -820,6 +989,14 @@ int main(int argc, char **argv)
         tx_pump();
         periodic();
         tx_pump();
+        if (unpair_req) {  /* "unpair": the reply has been sent; forget the bridge and stop (pair again with --pair) */
+            usleep(200000);
+            logf_("unpaired by a config command -> registration removed (pair again with --pair)");
+            bridge_ch = 0;
+            state_save();
+            rc = 1;
+            goto out;
+        }
         if (C.verbose && now_ms() - last_stat >= 10000) {
             last_stat = now_ms();
             print_stats();
