@@ -1056,6 +1056,15 @@ int main(int argc, char **argv)
     }
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     unlink(C.ctl_path);
+    {   /* the folder of the FIFO may not exist yet on the first start (state_save creates it only when saving) */
+        char dir[sizeof(C.ctl_path)];
+        snprintf(dir, sizeof(dir), "%s", C.ctl_path);
+        char *sl = strrchr(dir, '/');
+        if (sl && sl != dir) {
+            *sl = 0;
+            mkdir(dir, 0755);
+        }
+    }
     if (mkfifo(C.ctl_path, 0660) == 0 || errno == EEXIST) ctl_fd = open(C.ctl_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
     if (ctl_fd < 0) logf_("cannot create the command FIFO: %s (%s); continuing without commands", C.ctl_path, strerror(errno));
     signal(SIGINT, on_sig);
