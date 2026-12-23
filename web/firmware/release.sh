@@ -9,9 +9,10 @@
 #
 #  - 2026/11/22 : Start Writing
 #  - 2026/12/23 : Build the firmware for both radios (ESP-NOW and ta-link)
+#  - 2026/12/23 : Commit package-lock.json with package.json
 #
 # The tag v<version> goes on a commit that already holds the firmware built for that version:
-#   1. "npm version <version> --no-git-tag-version": package.json, and through the "version" script the firmware
+#   1. "npm version <version> --no-git-tag-version": package.json and package-lock.json, and through the "version" script the firmware
 #      sources (MIMUZ_LINK_VERSION), library.properties and web/package.json
 #   2. commit "Version <version>"
 #   3. build the bridge and client firmware for both radios from that commit (web/firmware/build.sh all)
@@ -41,7 +42,7 @@ if git rev-parse -q --verify "refs/tags/v$NEW" > /dev/null; then
 fi
 
 npm version "$NEW" --no-git-tag-version
-git add package.json
+git add package.json package-lock.json
 git commit -m "Version $NEW"
 
 MIMUZ_RELEASE=1 sh ./web/firmware/build.sh all
