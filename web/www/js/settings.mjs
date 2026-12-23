@@ -9,22 +9,24 @@
 
  - 2026/11/22 : Start Writing
  - 2026/11/22 : Fixed device name prefixes and USB IDs of the bridge and the client
+ - 2026/12/23 : The Linux bridge's prefix (a bridge too)
 
 */
 // Device names are "<fixed prefix>-<unique ID (11 characters)>"; the prefixes are fixed so that the console (and other
 // applications) can tell bridges and clients apart by name. The bridge's USB serial number is its unique ID.
-export const NAME_PREFIX = { bridge: 'mi:muz:bridgeESPS3-', client: 'mi:muz:conESP32C6-' };
+export const NAME_PREFIX = { bridge: 'mi:muz:bridgeESPS3-', bridgeLinux: 'mi:muz:bridgeLinux-', client: 'mi:muz:conESP32C6-' };
 export const UID_LEN = 11;
 // USB IDs of the serial ports: the bridge's are set by its firmware, the client's are the ESP32-C6's built-in USB
 export const USB_IDS = { bridge: { vid: 0x2886, pid: 0x8057 }, client: { vid: 0x303a, pid: 0x1001 } };
 
+// 'bridge' (ESP32-S3 or Linux), 'client' or 'other'
 export function kindOfName(name) {
-  for (const [kind, p] of Object.entries(NAME_PREFIX)) if (name.startsWith(p)) return kind;
+  for (const [key, p] of Object.entries(NAME_PREFIX)) if (name.startsWith(p)) return key === 'bridgeLinux' ? 'bridge' : key;
   return 'other';
 }
 export function uidOfName(name) {
-  const kind = kindOfName(name);
-  return kind === 'other' ? '' : name.slice(NAME_PREFIX[kind].length, NAME_PREFIX[kind].length + UID_LEN);
+  for (const p of Object.values(NAME_PREFIX)) if (name.startsWith(p)) return name.slice(p.length, p.length + UID_LEN);
+  return '';
 }
 export function kindOfUsb(usb) {
   for (const [kind, id] of Object.entries(USB_IDS)) if (usb.vid === id.vid && usb.pid === id.pid) return kind;

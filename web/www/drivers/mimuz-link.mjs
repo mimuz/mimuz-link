@@ -13,6 +13,7 @@
  - 2026/11/27 : Application area of a client (appRead, appWrite, appClear, appFlush)
  - 2026/11/27 : A client on its own USB serial port (SerialClient on Web Serial, MimuzDevice.openSerial)
  - 2026/12/05 : Host awake: MimuzDevice.keepAwake() keeps a client that allows it awake while the application uses it
+ - 2026/12/23 : Bridges on Linux (mlink-bridge, "mi:muz:bridgeLinux-<unique ID>") are found too
 
 */
 // The low-level driver of mimuz-link for web pages. It finds the bridges among the Web MIDI ports, learns which client
@@ -29,9 +30,10 @@
 //   link.addEventListener('change', () => render(link.bridges, link.clients));
 //
 // What it uses (see docs/config-commands.md of mimuz-link, "SysEx over USB-MIDI"; the API: docs/js-driver.md):
-//   - Bridges are the MIDI ports whose names contain "mi:muz:bridgeESPS3-<unique ID>" (8 ports each). Which MIDI port is
-//     which bridge port is learned from the bridge's port replies (cmd 01), not from the port names, which differ
-//     between operating systems.
+//   - Bridges are the MIDI ports whose names contain "mi:muz:bridgeESPS3-<unique ID>" (the ESP32-S3 bridge over USB) or
+//     "mi:muz:bridgeLinux-<unique ID>" (the Linux bridge, mlink-bridge, on the ALSA sequencer), 8 ports each. Both
+//     answer the same SysEx. Which MIDI port is which bridge port is learned from the bridge's port replies (cmd 01),
+//     not from the port names, which differ between operating systems.
 //   - A bridge tells the clients on its ports (device name, label, model). From format version 2 on it also tells by
 //     itself when a client connects, leaves or tells its label; older bridges are asked again every pollMs.
 //   - Clients without a bridge are BLE-MIDI devices named "mi:muz:conESP32C6-<unique ID>". They do not answer SysEx,
@@ -51,7 +53,8 @@
 // Several pages may talk to the same bridge at once (each sees the others' replies; command ids start at random so
 // that the replies are told apart). Some operating systems let only one program open a MIDI port at a time.
 
-export const NAME_PREFIX = { bridge: 'mi:muz:bridgeESPS3-', client: 'mi:muz:conESP32C6-' };
+export const NAME_PREFIX = { bridge: 'mi:muz:bridgeESPS3-', bridgeLinux: 'mi:muz:bridgeLinux-', client: 'mi:muz:conESP32C6-' };
+export const BRIDGE_PREFIXES = [NAME_PREFIX.bridge, NAME_PREFIX.bridgeLinux];
 export const UID_LEN = 11;
 export const NUM_PORTS = 8;
 export const APP_SIZE = 1024;    // bytes in a client's application area
@@ -735,17 +738,19 @@ export default class MimuzLink extends Emitter {
 
   _scan() {
     if (!this.midi || this._closed) return;
-    const group = (ports, prefix) => {
+    const group = (ports, prefixes) => {
       const m = new Map();
       for (const p of ports) {
         if (p.state !== 'connected') continue;
-        const k = deviceKey(p.name, prefix);
-        if (k) (m.get(k) ?? m.set(k, []).get(k)).push(p);
+        for (const prefix of [].concat(prefixes)) {
+          const k = deviceKey(p.name, prefix);
+          if (k) { (m.get(k) ?? m.set(k, []).get(k)).push(p); break; }
+        }
       }
       return m;
     };
-    const outs = group(this.midi.outputs.values(), NAME_PREFIX.bridge);
-    const ins = group(this.midi.inputs.values(), NAME_PREFIX.bridge);
+    const outs = group(this.midi.outputs.values(), BRIDGE_PREFIXES);
+    const ins = group(this.midi.inputs.values(), BRIDGE_PREFIXES);
     let changed = false;
     for (const [k, b] of this._bridges) {
       if (outs.has(k) && ins.has(k)) continue;
