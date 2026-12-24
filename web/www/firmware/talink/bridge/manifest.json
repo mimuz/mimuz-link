@@ -1,11 +1,11 @@
 {
   "name": "mimuz-link bridge (XIAO ESP32-S3, ta-link)",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "radio": "talink",
-  "talink": "0.1.0",
-  "rev": "1b384ed",
-  "built": "2026-12-23T20:31:18+0900",
-  "app_size": 990912,
+  "talink": "0.1.1",
+  "rev": "6d1c79b",
+  "built": "2026-12-24T23:07:56+0900",
+  "app_size": 990752,
   "new_install_prompt_erase": false,
   "new_install_improv_wait_time": 0,
   "builds": [
