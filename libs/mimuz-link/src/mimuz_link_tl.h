@@ -10,6 +10,7 @@
  - 2026/12/20 : Start Writing (experiment for comparing ESP-NOW and the open transport in long runs; not for release)
  - 2026/12/23 : Hot path in IRAM; trial encryption with Ascon-AEAD128 (MLTL_CRYPT, MLTL_CRYPT_ACK)
  - 2026/12/23 : MLTL_CRYPT uses the SEC of the ta-link core (spec 0.1.5) instead of its own framing; MLTL_CRYPT_ACK removed
+ - 2026/12/24 : ta-link 0.1.1 (spec 0.1.8, wire version 1); no change in this file but comments
 
 */
 // Selected at build time with MIMUZ_LINK_TRANSPORT_TALINK (with arduino-cli:
@@ -41,7 +42,7 @@
 #define MLTL_HW_ACK 1  // trial: confirm unicast data with the hardware ACK (TL_F_HA) and a batched ta-link ACK; all devices must run the same build
 #endif
 #ifndef MLTL_TL_EXP
-#define MLTL_TL_EXP 32  // ta-link backend: 32 = receive through the net80211 category-127 hook (ESP32 HAL only). The frame format is that of 0.1.4 and 0.1.5 (wire version 4, destination in Address 1); all devices must run such a build
+#define MLTL_TL_EXP 32  // ta-link backend: 32 = receive through the net80211 category-127 hook (ESP32 HAL only). The frame format is that of the ta-link library (TL_VERSION); all devices must have the same wire version
 #endif
 #ifndef MLTL_TACK_ADAPTIVE
 #define MLTL_TACK_ADAPTIVE 1  // learn the wait from the measured round trip per peer (an S3 answers more slowly than a C6)
