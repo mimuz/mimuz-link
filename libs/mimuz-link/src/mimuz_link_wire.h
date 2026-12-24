@@ -23,7 +23,7 @@
 #include <stdbool.h>
 #endif
 
-#define MIMUZ_LINK_VERSION "0.2.0"
+#define MIMUZ_LINK_VERSION "0.2.1"
 #define ENM_MAGIC 0xE7
 #define ENM_VERSION 8
 // Radio. The packet format is the same on every radio, but devices on different radios cannot hear each other: a
