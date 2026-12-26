@@ -11,6 +11,7 @@
  - 2026/12/23 : Hot path in IRAM; trial encryption with Ascon-AEAD128 (MLTL_CRYPT, MLTL_CRYPT_ACK)
  - 2026/12/23 : MLTL_CRYPT uses the SEC of the ta-link core (spec 0.1.5) instead of its own framing; MLTL_CRYPT_ACK removed
  - 2026/12/24 : ta-link 0.1.1 (spec 0.1.8, wire version 1); no change in this file but comments
+ - 2026/12/27 : ta-link 0.1.2 (spec 0.1.10): the trial encryption (MLTL_CRYPT) removed, as SEC was removed from ta-link
 
 */
 // Selected at build time with MIMUZ_LINK_TRANSPORT_TALINK (with arduino-cli:
@@ -76,67 +77,12 @@ static volatile uint32_t mltlRefused = 0, mltlPeerRestart = 0, mltlPeerBusy = 0;
 static const uint8_t MLTL_BCAST[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
 // The functions on every send and receive are placed in IRAM, like MLINK_HOT in the bridge and the client
 // (MLINK_HOT is not defined yet when this file is included by the client). Flash code on this path cost the S3
-// about 30 us per round trip in the measurement firmware (reports/survey/ascon_meas_01.md, 2026-12-23).
+// about 30 us per round trip in the measurement firmware (2026-12-23).
 #ifndef MIMUZ_LINK_NO_IRAM
 #define MLTL_HOT IRAM_ATTR
 #else
 #define MLTL_HOT
 #endif
-
-// ---- Trial: ta-link SEC (spec 0.1.5, section 10) with Ascon-AEAD128 (MLTL_CRYPT=1) ----
-// Every individually added peer requires protection (tl_peer_set_sec). The core sets up a session with a handshake,
-// then protects DATA and the T-ACKs (counter, replay protection, rekeying are done by the core). Broadcast frames
-// stay unprotected (the spec has no group keys); they reach mimuz-link as before.
-// Until the session is set up (about one round trip after the peer is added), a unicast send is refused with
-// TL_ERR_NOSESSION. Within MLTL_SEC_WAIT_MS of adding the peer it is reported as NO_MEM, so that the library hands
-// the packet over again 1 ms later; after that (a peer without SEC or out of reach) as an error, so that the packet
-// is dropped and the radio is not restarted (the library restarts it after 1 s of NO_MEM). The core tries a new
-// handshake at most once a second while sends are refused.
-// The key is a fixed test key shared by every device (MLTL_CRYPT_KEY); key distribution is outside ta-link.
-// The initialization (p12) for the next frames is computed in advance by a low-priority task (tl_sec_idle).
-// All devices must run a build with the same setting.
-#ifndef MLTL_CRYPT
-#define MLTL_CRYPT 0
-#endif
-#ifndef MLTL_CRYPT_TAG
-#define MLTL_CRYPT_TAG 8  // 8 = suite 0x01 (64-bit tag), 16 = suite 0x02
-#endif
-#ifndef MLTL_CRYPT_KEY
-#define MLTL_CRYPT_KEY {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
-#endif
-#ifndef MLTL_CRYPT_KEY_ID
-#define MLTL_CRYPT_KEY_ID 1
-#endif
-#ifndef MLTL_SEC_WAIT_MS
-#define MLTL_SEC_WAIT_MS 100  // more than the handshake's own limit (4 tries 10 ms apart)
-#endif
-#if MLTL_CRYPT
-#if !TL_SEC
-#error "MLTL_CRYPT needs the ta-link core built with TL_SEC"
-#endif
-static const uint8_t mltlKey[16] = MLTL_CRYPT_KEY;
-static TaskHandle_t mltlPreTask = nullptr;
-static volatile uint32_t mltlNoSess = 0, mltlNoSessDrop = 0, mltlSecUp = 0, mltlSecFail = 0;
-static uint32_t mltlSecT[MLTL_PEERS];  // millis() when protection was set for the peer
-static void mltl_pre_task(void *) {
-  for (;;) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    tl_sec_idle();
-  }
-}
-static void MLTL_HOT mltl_pre_kick() {
-  if (mltlPreTask) xTaskNotifyGive(mltlPreTask);
-}
-static tl_err_t mltl_sec_on(const uint8_t *mac) {
-  tl_sec_opt_t o;
-  memset(&o, 0, sizeof(o));
-  o.required = true;
-  o.suite = MLTL_CRYPT_TAG == 16 ? TL_SEC_SUITE_ASCON_T128 : TL_SEC_SUITE_ASCON_T64;
-  o.key_id = MLTL_CRYPT_KEY_ID;
-  memcpy(o.key, mltlKey, 16);
-  return tl_peer_set_sec(mac, &o);
-}
-#endif  // MLTL_CRYPT
 
 static int MLTL_HOT mltl_peer_find(const uint8_t *mac) {
   for (int i = 0; i < MLTL_PEERS; i++)
@@ -155,9 +101,6 @@ static void MLTL_HOT mltl_on_recv(const uint8_t src[6], const uint8_t *d, size_t
   memcpy(t, info->to_me ? mltlMac : MLTL_BCAST, 6);
   esp_now_recv_info_t ri = {s, t, &rc};
   cb(&ri, d, (int)n);
-#if MLTL_CRYPT
-  if (info->sec) mltl_pre_kick();
-#endif
 }
 
 static void MLTL_HOT mltl_on_result(uint32_t tag, tl_result_t r, const tl_tx_info_t *, void *) {
@@ -187,10 +130,6 @@ static void mltl_on_event(tl_event_t ev, const void *, void *) {
     case TL_EV_TX_REFUSED: mltlRefused++; break;  // mimuz-link restarts the radio itself on NO_MEM lasting 1 s
     case TL_EV_PEER_RESTARTED: mltlPeerRestart++; break;
     case TL_EV_PEER_BUSY: mltlPeerBusy++; break;
-#if MLTL_CRYPT
-    case TL_EV_SEC_ESTABLISHED: mltlSecUp++; mltl_pre_kick(); break;
-    case TL_EV_SEC_FAILED: mltlSecFail++; break;
-#endif
     default: break;
   }
 }
@@ -218,9 +157,6 @@ static esp_err_t mltl_init() {
     c.cb.on_event = mltl_on_event;
     if (tl_esp32_start(&o, &c) != ESP_OK) return ESP_ERR_ESPNOW_INTERNAL;
     esp_wifi_get_mac(WIFI_IF_STA, mltlMac);
-#if MLTL_CRYPT
-    if (!mltlPreTask) xTaskCreate(mltl_pre_task, "ascon_pre", 3072, nullptr, 2, &mltlPreTask);
-#endif
     mltlStarted = true;
   } else if (tl_esp32_rearm() != ESP_OK) {  // after the Wi-Fi driver was restarted
     return ESP_ERR_ESPNOW_INTERNAL;
@@ -255,14 +191,6 @@ static esp_err_t mltl_add_peer(const esp_now_peer_info_t *pi) {
     if (mltlPeerUsed[i]) continue;
     if (memcmp(pi->peer_addr, MLTL_BCAST, 6) != 0) {
       if (tl_peer_add(pi->peer_addr) != TL_OK) return ESP_ERR_ESPNOW_FULL;
-#if MLTL_CRYPT
-      mltlSecT[i] = millis();
-      // starts the handshake. Never fall back to unprotected frames: more peers than TL_SEC_MAX_PEERS are refused
-      if (mltl_sec_on(pi->peer_addr) != TL_OK) {
-        tl_peer_del(pi->peer_addr);
-        return ESP_ERR_ESPNOW_FULL;
-      }
-#endif
     }
     memcpy(mltlPeer[i], pi->peer_addr, 6);
     mltlPeerUsed[i] = true;
@@ -293,19 +221,8 @@ static esp_err_t MLTL_HOT mltl_send(const uint8_t *mac, const uint8_t *d, size_t
   tl_send_opt_t o = {!bc, MLTL_RETRIES, 0, tag, false};
   tl_err_t e = tl_send(bc ? nullptr : mac, d, n, &o);
   sl.sync = false;
-#if MLTL_CRYPT
-  if (!bc) mltl_pre_kick();
-#endif
   switch (e) {
     case TL_OK: return ESP_OK;
-#if MLTL_CRYPT
-    case TL_ERR_NOSESSION: {
-      int i = mltl_peer_find(mac);
-      if (i >= 0 && millis() - mltlSecT[i] < MLTL_SEC_WAIT_MS) { mltlNoSess++; return ESP_ERR_ESPNOW_NO_MEM; }
-      mltlNoSessDrop++;
-      return ESP_ERR_ESPNOW_INTERNAL;
-    }
-#endif
     case TL_ERR_FULL: mltlRejFull++; return ESP_ERR_ESPNOW_NO_MEM;
     case TL_ERR_TX: mltlRejTx++; return ESP_ERR_ESPNOW_NO_MEM;
     case TL_ERR_SIZE: case TL_ERR_ARG: return ESP_ERR_ESPNOW_ARG;
@@ -343,12 +260,12 @@ static void mltl_peer_fields(Print &o, const uint8_t *mac) {
   uint32_t h4 = 0;
   for (int k = 3; k < TL_HIST_N; k++) h4 += c.hist[k];
   o.printf(" mac=%02X:%02X sent=%lu ok1=%lu deliv=%lu noack=%lu exp=%lu txf=%lu h=%lu/%lu/%lu/%lu rx=%lu dup=%lu rssi=%d/%d/%d"
-           " unresp=%u rst=%u Lsent=%lu Lok1=%lu Lnoack=%lu Lunresp=%u Lrst=%u tack=%lu sec=%u/%02X",
+           " unresp=%u rst=%u Lsent=%lu Lok1=%lu Lnoack=%lu Lunresp=%u Lrst=%u tack=%lu",
            mac[4], mac[5], (unsigned long)c.sent, (unsigned long)c.first_ok, (unsigned long)c.deliv, (unsigned long)c.noack,
            (unsigned long)c.expired, (unsigned long)c.txfail, (unsigned long)c.hist[0], (unsigned long)c.hist[1],
            (unsigned long)c.hist[2], (unsigned long)h4, (unsigned long)c.rx_data, (unsigned long)c.rx_dup, c.rssi_min,
            c.rssi_avg, c.rssi_max, c.unresp_count, c.restarts, (unsigned long)l.sent, (unsigned long)l.first_ok,
-           (unsigned long)l.noack, l.unresp_count, l.restarts, (unsigned long)pi.tack_us, (unsigned)pi.sec_state, pi.sec_session);
+           (unsigned long)l.noack, l.unresp_count, l.restarts, (unsigned long)pi.tack_us);
 }
 
 // The first registered peer (for a client: the bridge). nullptr if none
@@ -389,15 +306,6 @@ static void mltl_print_stats(Print &o) {
            (unsigned long)h.restarts, (unsigned long)h.heap_before, (unsigned long)h.heap_after);
   mltl_print_events(o, 6);
   o.print("\n");
-#if MLTL_CRYPT
-  o.printf("tlsec: tag=%d tx=%lu rx=%lu auth_fail=%lu replay=%lu unprot_drop=%lu no_session=%lu/%lu/%lu hs=%lu/%lu/%lu resp=%lu"
-           " up=%lu fail=%lu pre=%lu/%lu\n",
-           MLTL_CRYPT_TAG, (unsigned long)s.sec_tx, (unsigned long)s.sec_rx, (unsigned long)s.sec_auth_fail,
-           (unsigned long)s.sec_replay, (unsigned long)s.sec_unprot_drop, (unsigned long)s.sec_no_session,
-           (unsigned long)mltlNoSess, (unsigned long)mltlNoSessDrop, (unsigned long)s.sec_hs_start, (unsigned long)s.sec_hs_ok, (unsigned long)s.sec_hs_fail,
-           (unsigned long)s.sec_resp_ok, (unsigned long)mltlSecUp, (unsigned long)mltlSecFail, (unsigned long)s.sec_pre_hit,
-           (unsigned long)s.sec_pre_miss);
-#endif
   o.printf("tldbg: rx_ack=%lu nomatch=%lu nonode=%lu lagmax=%lu late_age=%lu noack_dt=%lu hw_ack=%lu/%lu hw_false=%lu late_loss=%lu ack_agg=%lu/%lu pa=%lu roc=%lu/%lu/%lu/%lu/%lu\n", (unsigned long)s.rx_ack,
            (unsigned long)s.rx_ack_nomatch, (unsigned long)s.rx_ack_nonode, (unsigned long)s.dbg_lag_max,
            (unsigned long)s.dbg_late_age, (unsigned long)s.dbg_noack_dt, (unsigned long)s.hw_ack_ok,
@@ -425,11 +333,7 @@ static void mltl_print_stats(Print &o) {
 #define esp_wifi_set_promiscuous_rx_cb mltl_set_promiscuous_rx_cb
 #define esp_wifi_set_promiscuous_filter mltl_set_promiscuous_filter
 #define esp_wifi_set_promiscuous mltl_set_promiscuous
-#if MLTL_CRYPT
-#define MLINK_TRANSPORT_NAME "ta-link+sec"
-#else
 #define MLINK_TRANSPORT_NAME "ta-link"
-#endif
 #else
 #define MLINK_TRANSPORT_NAME "esp-now"
 #endif

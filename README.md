@@ -136,9 +136,10 @@ ta-link library (`third_party/ta-link/arduino/ta_link`) has to be installed next
 
 - The packets are the same, but devices on different radios cannot hear each other: write the same radio to a bridge
   and to all of its clients. The BLE-MIDI fallback of a client is the same on both.
-- ta-link devices also need the same wire version (`talink_wire=` in `info`). mimuz-link 0.2.0 has ta-link 0.1.0 (wire
-  version 4); 0.2.1 has ta-link 0.1.1 (wire version 1), whose frame format is different, so update the bridge and all of its clients,
-  Linux included, together. Pairings are kept.
+- ta-link devices also need the same frame format. mimuz-link 0.2.0 has ta-link 0.1.0, 0.2.1 has ta-link 0.1.1, and
+  the source after 0.2.1 has ta-link 0.1.2 (not tested on hardware yet). All three formats are different, so update the
+  bridge and all of its clients, Linux included, together. Compare `talink=` in `info`: the wire version (`talink_wire=`)
+  is 1 in both ta-link 0.1.1 and 0.1.2. Pairings are kept.
 - Writing firmware keeps the settings, pairings included. Each pairing records the radio it was made on (pairings
   saved by 0.1.6 and earlier were made on ESP-NOW). When both sides run the same radio again, the pairing works as it
   is. A client whose bridge does not answer and was paired on the other radio says so on its serial log.

@@ -8,6 +8,7 @@
 #  - 2026/12/22 : Start Writing
 #  - 2026/12/23 : Moved into the mimuz-link repository; ta-link from the submodule third_party/ta-link
 #  - 2026/12/23 : make install / uninstall (programs and systemd units, see docs/linux.md)
+#  - 2026/12/27 : ta-link 0.1.2 (no tl_ascon.c)
 #
 # Uses the ta-link core and Linux HAL (TALINK, default: the submodule; run "git submodule update --init" first) and the
 # mimuz-link packet format (libs/mimuz-link/src/mimuz_link_wire.h). Build on Linux:
@@ -23,7 +24,7 @@ WIRE = ../libs/mimuz-link/src
 CC ?= cc
 CFLAGS ?= -O2 -g
 CFLAGS += -std=c11 -Wall -Wextra -Werror -I$(WIRE) -I$(TALINK)/core/include -I$(TALINK)/port/linux/include
-TLSRC = seqmidi.c $(TALINK)/core/src/ta_link.c $(TALINK)/core/src/tl_ascon.c $(TALINK)/port/linux/src/ta_link_linux.c \
+TLSRC = seqmidi.c $(TALINK)/core/src/ta_link.c $(TALINK)/port/linux/src/ta_link_linux.c \
         $(TALINK)/port/linux/src/ta_link_linux_dongle.c
 DEPS = $(TLSRC) seqmidi.h $(WIRE)/mimuz_link_wire.h $(TALINK)/core/include/ta_link.h
 
