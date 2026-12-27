@@ -9,6 +9,7 @@
 
  - 2026/11/19 : Start Writing
  - 2026/11/20 : Remove the switch input (runs on a bare board)
+ - 2026/12/27 : XIAO ESP32-C3 (other pins, no built-in LED)
 
 */
 // Test device (application side): puts a production-like load on the C6
@@ -26,9 +27,22 @@
 #include <SPI.h>
 #include <esp_timer.h>
 
+#ifndef WL_LED_PIN
+#ifdef LED_BUILTIN
+#define WL_LED_PIN LED_BUILTIN
+#else
+#define WL_LED_PIN 10  // no built-in LED (XIAO ESP32-C3): D10, for an external LED
+#endif
+#endif
+
 namespace wl {
 
+#if defined(CONFIG_IDF_TARGET_ESP32C3)
+// On the C3, GPIO18/19 are the USB lines, so use free pins (XIAO ESP32-C3: D2/D3/D4/D5)
+static const int PIN_SCK = 4, PIN_MISO = 5, PIN_MOSI = 6, PIN_LATCH = 7;
+#else
 static const int PIN_SCK = 19, PIN_MISO = 20, PIN_MOSI = 18, PIN_LATCH = 21;  // production board (D8/D9/D10/D3)
+#endif
 static const uint32_t SPI_HZ = 2000000;
 
 typedef void (*SendFn)(uint8_t st, uint8_t d1, uint8_t d2);
@@ -106,7 +120,7 @@ static void scanTask(void *) {
       }
     }
 
-    digitalWrite(LED_BUILTIN, extLed ? LOW : HIGH);  // lit by a Note On from the PC
+    digitalWrite(WL_LED_PIN, extLed ? LOW : HIGH);  // lit by a Note On from the PC
 
     // --- burst (period in 1 ms steps)
     if (burstPeriodMs) {
@@ -133,7 +147,7 @@ static void begin(SendFn fn, UBaseType_t prio) {
   sendFn = fn;
   pinMode(PIN_LATCH, OUTPUT);
   digitalWrite(PIN_LATCH, HIGH);
-  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(WL_LED_PIN, OUTPUT);
   SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, -1);
   pinMode(PIN_MISO, INPUT_PULLDOWN);  // no board: read 0
   xTaskCreate(scanTask, "scan", 4096, NULL, prio, &scanTaskH);

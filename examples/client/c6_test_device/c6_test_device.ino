@@ -12,6 +12,7 @@
  - 2026/11/22 : Build without the scan task with -DTEST_WORKLOAD=0 (for comparing with other libraries)
  - 2026/11/22 : -DTEST_TASK_PRIO=n sets the priorities of the mimuz-link send and receive tasks (for comparison)
  - 2026/11/23 : Model "test"
+ - 2026/12/27 : Also builds for XIAO ESP32-C3
 
 */
 // Test device (application): bare XIAO ESP32-C6 (no external wiring)
@@ -33,7 +34,7 @@
 #include <mimuz_link_testproto.h>
 #include "workload.h"
 
-#define LED_PIN LED_BUILTIN  // XIAO C6 user LED (Low = on)
+#define LED_PIN WL_LED_PIN  // XIAO C6 user LED (Low = on); see workload.h
 #define LED_ON LOW
 #define LED_OFF HIGH
 
