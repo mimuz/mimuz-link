@@ -12,6 +12,7 @@
 #  - 2026/11/22 : Record the source commit; quiet about the missing tag when run by release.sh
 #  - 2026/11/23 : Also the basic client example (www/firmware/basic)
 #  - 2026/12/23 : Radio as the first argument: espnow (www/firmware/<name>), talink (www/firmware/talink/<name>) or all
+#  - 2026/12/30 : Keep the folder names of the build computer out of the firmware (and stop if any is left)
 #
 # Builds the bridge (examples/bridge/s3_bridge), the client test device (examples/client/c6_test_device, "client") and
 # the basic client example (examples/client/basic, "basic") with arduino-cli and
@@ -80,6 +81,10 @@ elif [ -z "$MIMUZ_RELEASE" ] && [ "$(git -C "$ROOT" describe --tags --exact-matc
 fi
 BUILT=$(date +%Y-%m-%dT%H:%M:%S%z)
 DATA=$(arduino-cli config get directories.data)
+# __FILE__ in the libraries and the core would put the folders of this computer, user name included, into the firmware.
+# The last matching map wins, so the most general one comes first.
+# (Needs "compile --clean": arduino-cli reuses a core compiled earlier even when these flags differ.)
+FLAGS="$FLAGS \"-ffile-prefix-map=$HOME=home\" \"-ffile-prefix-map=$DATA=arduino\" \"-ffile-prefix-map=$ROOT=mimuz-link\""
 CORE=$(ls -d "$DATA"/packages/esp32/hardware/esp32/*/ | sort -V | tail -1)
 BOOT_APP0="$CORE/tools/partitions/boot_app0.bin"
 
@@ -90,8 +95,14 @@ build() {
   base=$(basename "$sketch")
   echo "== $name $RADIO ($fqbn)"
   # shellcheck disable=SC2086
-  arduino-cli compile $LIBS --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=$FLAGS" \
+  arduino-cli compile --clean $LIBS --fqbn "$fqbn" --build-property "compiler.cpp.extra_flags=$FLAGS" \
     --build-property "compiler.c.extra_flags=$FLAGS" --output-dir "$TMP/$name" "$ROOT/$sketch"
+  for f in "$base.ino.bootloader.bin" "$base.ino.partitions.bin" "$base.ino.bin"; do
+    if LC_ALL=C grep -aqF -e "$HOME" -e "$ROOT" "$TMP/$name/$f"; then
+      echo "$f contains a folder name of this computer; not using it" >&2
+      exit 1
+    fi
+  done
   rm -rf "${OUT:?}/$name"
   mkdir -p "$OUT/$name"
   cp "$TMP/$name/$base.ino.bootloader.bin" "$OUT/$name/bootloader.bin"
