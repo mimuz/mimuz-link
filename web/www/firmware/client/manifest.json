@@ -1,10 +1,10 @@
 {
   "name": "mimuz-link client test device (XIAO ESP32-C6)",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "radio": "espnow",
-  "rev": "6d1c79b",
-  "built": "2026-12-24T23:06:41+0900",
-  "app_size": 1367392,
+  "rev": "b0fb331",
+  "built": "2026-12-30T20:05:59+0900",
+  "app_size": 1367312,
   "new_install_prompt_erase": false,
   "new_install_improv_wait_time": 0,
   "builds": [
