@@ -9,6 +9,7 @@
 #  - 2026/12/23 : Moved into the mimuz-link repository; ta-link from the submodule third_party/ta-link
 #  - 2026/12/23 : make install / uninstall (programs and systemd units, see docs/linux.md)
 #  - 2026/12/27 : ta-link 0.1.2 (no tl_ascon.c)
+#  - 2026/12/30 : ta-link 0.1.5 (no change in this file)
 #
 # Uses the ta-link core and Linux HAL (TALINK, default: the submodule; run "git submodule update --init" first) and the
 # mimuz-link packet format (libs/mimuz-link/src/mimuz_link_wire.h). Build on Linux:

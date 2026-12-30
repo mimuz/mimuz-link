@@ -12,6 +12,7 @@
  - 2026/12/23 : MLTL_CRYPT uses the SEC of the ta-link core (spec 0.1.5) instead of its own framing; MLTL_CRYPT_ACK removed
  - 2026/12/24 : ta-link 0.1.1 (spec 0.1.8, wire version 1); no change in this file but comments
  - 2026/12/27 : ta-link 0.1.2 (spec 0.1.10): the trial encryption (MLTL_CRYPT) removed, as SEC was removed from ta-link
+ - 2026/12/30 : ta-link 0.1.5 (spec 0.1.11, Company ID EA:2D:31); MLTL_TACK_US 2000 like the default of ta-link (was 800)
 
 */
 // Selected at build time with MIMUZ_LINK_TRANSPORT_TALINK (with arduino-cli:
@@ -49,7 +50,7 @@
 #define MLTL_TACK_ADAPTIVE 1  // learn the wait from the measured round trip per peer (an S3 answers more slowly than a C6)
 #endif
 #ifndef MLTL_TACK_US
-#define MLTL_TACK_US 800      // time to wait for the acknowledgement
+#define MLTL_TACK_US 2000     // time to wait for the acknowledgement; used only with MLTL_HW_ACK 0
 #endif
 #define MLTL_NET_ID 0x4D4C    // network ID of mimuz-link on the transport
 #define MLTL_RING 32          // packets remembered for the send-complete callback (more than TL_MAX_INFLIGHT)
