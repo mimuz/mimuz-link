@@ -137,8 +137,8 @@ ta-link library (`third_party/ta-link/arduino/ta_link`) has to be installed next
 - The packets are the same, but devices on different radios cannot hear each other: write the same radio to a bridge
   and to all of its clients. The BLE-MIDI fallback of a client is the same on both.
 - ta-link devices also need the same frame format. mimuz-link 0.2.0 has ta-link 0.1.0, 0.2.1 has ta-link 0.1.1, and
-  0.2.2 has ta-link 0.1.5 (tested with the ESP32-S3 bridge and two ESP32-C6 and one ESP32-C3 clients at once, and with
-  the Linux bridge and an ESP32-C6 client; not yet with the Linux client). All three formats are different, so update the
+  0.2.2 has ta-link 0.1.5 (tested with the ESP32-S3 bridge and two ESP32-C6 and one ESP32-C3 clients at once, with
+  the Linux bridge and an ESP32-C6 client, and with the Linux client and the ESP32-S3 bridge). All three formats are different, so update the
   bridge and all of its clients, Linux included, together. Compare `talink=` in `info`: the wire version
   (`talink_wire=`) is 1 in both ta-link 0.1.1 and 0.1.5. Pairings are kept. With mixed versions a sender may see its
   packets as delivered although the other side discards them. The ESP-NOW firmware is not affected by this.

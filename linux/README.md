@@ -73,6 +73,7 @@ echo ports > /var/lib/mimuz-link/bridge-wlan1.ctl    # a command; the reply is p
 |---|---|
 | `mlink-port` to an ESP32-S3 bridge: PING/PONG, 1000 times | No loss. Round trip p50 1.01 ms, p99 2.93 ms |
 | PC → ESP32 bridge → `mlink-port` (echoed by ALSA) → bridge → PC | p50 1.65 ms, against 1.61 ms with an ESP32-C6 client in the same place (round trip including USB) |
+| The same with 0.2.2 (ta-link 0.1.5), about 2.5 m apart, 2000 times per run | ch 13 (2 runs): p50 1.56-1.58 ms, 1 and 2 lost. ch 6: p50 1.57 ms, no loss |
 | `mlink-bridge` with an ESP32-C6 client: MIDI round trip from ALSA, 10 ms apart, 3000 times | No loss. p50 1.00-1.02 ms, p99 2.54-2.70 ms |
 | The same with ta-link 0.1.5: 10 ms apart, 2 x 2000 times | No loss. p50 0.98-1.00 ms, p99 3.18-3.31 ms |
 | `mlink-bridge` with three ESP32-C6 clients: delivery between clients (four radio hops) | p50 2.1-3.1 ms. One loss in 8000 |
