@@ -13,6 +13,7 @@
  - 2026/11/22 : -DTEST_TASK_PRIO=n sets the priorities of the mimuz-link send and receive tasks (for comparison)
  - 2026/11/23 : Model "test"
  - 2026/12/27 : Also builds for XIAO ESP32-C3
+ - 2027/01/01 : ta-lslt when built with MIMUZ_LINK_LSLT (L = start timeline 1, K = positions of timelines 1 and 2)
 
 */
 // Test device (application): bare XIAO ESP32-C6 (no external wiring)
@@ -165,6 +166,19 @@ static void serialCmd() {
   while (Serial.available()) {
     char c = Serial.read();
     if (mlink::serialInput(c)) continue;  // lines starting with @ are config commands (handled by mimuz-link)
+#ifdef MIMUZ_LINK_LSLT
+    if (c == 'L') { Serial.printf("timeline 1 start %d\n", mlink::lsltStart(1, 200000)); continue; }  // start in 200 ms on all devices
+    if (c == 'K') {  // positions of timelines 1 and 2 and the shared time [us]; the difference is the same on all devices
+      mlink::LsltLock l;
+      int64_t t = esp_timer_get_time();
+      for (uint32_t n = 1; n <= 2; n++) {
+        double pos = -1;
+        bool ok = mlink::lsltPosition(n, pos, t);
+        Serial.printf("timeline %lu known=%d position=%.0f shared=%.0f\n", (unsigned long)n, ok, pos, l.ok ? (double)lslt_shared_time(&mlink::lsltNode, t) : 0.0);
+      }
+      continue;
+    }
+#endif
     if (prev == 'r' && c >= '0' && c < '0' + ENM_RATE_NUM) {
       mlink::setRate(c - '0');
       Serial.printf("rate -> %s\n", enm_rate_name(mlink::rate()));
@@ -199,6 +213,12 @@ void setup() {
   mlink::onMidi(onMidi);
   mlink::onMidiFast(onMidiFast);
   mlink::Transport tr = mlink::begin(cfg);
+#ifdef MIMUZ_LINK_LSLT
+#ifndef MIMUZ_LINK_LSLT_GROUP
+#define MIMUZ_LINK_LSLT_GROUP "mimuz-test"
+#endif
+  if (mlink::lsltBegin(MIMUZ_LINK_LSLT_GROUP)) { mlink::lsltFollow(1); mlink::lsltFollow(2); }  // shared clock, timelines 1 and 2 (config command "lslt")
+#endif
 
 #ifndef TEST_WORKLOAD
 #define TEST_WORKLOAD 1
@@ -225,5 +245,14 @@ void loop() {
   }
   serialCmd();
   mlink::loop();
+#ifdef MIMUZ_LINK_LSLT
+  {  // flash the LED at every beat of timeline 2 while it runs (quarter notes, e.g. from a tempo controller)
+    static bool beat = false;
+    double p0, p1;
+    int64_t t = esp_timer_get_time();
+    bool on = mlink::lsltPosition(2, p0, t) && mlink::lsltPosition(2, p1, t + 1000) && p1 > p0 && p0 >= 0 && fmod(p0, 1e6) < 2e5;
+    if (on != beat) wl::extLed = beat = on;
+  }
+#endif
   delay(5);
 }

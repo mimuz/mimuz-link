@@ -8,6 +8,7 @@
  ver. history
 
  - 2026/11/19 : Start Writing
+ - 2027/01/01 : ta-lslt when built with MIMUZ_LINK_LSLT (L = start timeline 1, K = positions of timelines 1 and 2)
 
 */
 // Bridge (application): XIAO ESP32-S3
@@ -47,6 +48,12 @@ void setup() {
   mlink::onUsbMidi(onUsbMidi);
   mlink::setMidiLogFilter(logFilter);
   mlink::begin();
+#ifdef MIMUZ_LINK_LSLT
+#ifndef MIMUZ_LINK_LSLT_GROUP
+#define MIMUZ_LINK_LSLT_GROUP "mimuz-test"
+#endif
+  if (mlink::lsltBegin(MIMUZ_LINK_LSLT_GROUP)) { mlink::lsltFollow(1); mlink::lsltFollow(2); }  // shared clock, timelines 1 and 2 (config command "lslt")
+#endif
 }
 
 void loop() {
@@ -62,6 +69,19 @@ void loop() {
   while (Serial.available()) {
     char c = Serial.read();
     if (mlink::serialInput(c)) continue;  // lines starting with @ are config commands (handled by mimuz-link)
+#ifdef MIMUZ_LINK_LSLT
+    if (c == 'L') { Serial.printf("timeline 1 start %d\n", mlink::lsltStart(1, 200000)); continue; }  // start in 200 ms on all devices
+    if (c == 'K') {  // positions of timelines 1 and 2 and the shared time [us]; the difference is the same on all devices
+      mlink::LsltLock l;
+      int64_t t = esp_timer_get_time();
+      for (uint32_t n = 1; n <= 2; n++) {
+        double pos = -1;
+        bool ok = mlink::lsltPosition(n, pos, t);
+        Serial.printf("timeline %lu known=%d position=%.0f shared=%.0f\n", (unsigned long)n, ok, pos, l.ok ? (double)lslt_shared_time(&mlink::lsltNode, t) : 0.0);
+      }
+      continue;
+    }
+#endif
     if (c == 'v') { mlink::setVerbose(!mlink::isVerbose()); Serial.printf("verbose=%d\n", mlink::isVerbose()); }
     else if (c == 's') mlink::printStats(Serial);
     else if (c == 'l') mlink::printList(Serial);

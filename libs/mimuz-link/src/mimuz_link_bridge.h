@@ -28,6 +28,7 @@
                 bridge): the port shows "not identified yet" until the client tells its label again
  - 2026/12/23 : Record the radio each registration was made on (via); report the radio of the firmware (radio=) and
                 the registrations made on the other radio (registered_other_radio=)
+ - 2027/01/01 : Optional ta-lslt on the same radio (MIMUZ_LINK_LSLT, mimuz_link_lslt.h), config command "lslt"
 
 */
 // mimuz-link: communication part of the bridge (XIAO ESP32-S3)
@@ -611,6 +612,9 @@ static void MLINK_HOT busRoute(uint8_t src, const uint8_t *m) {
 }
 
 static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, int n) {
+#if defined(MIMUZ_LINK_LSLT) && !defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  if (n > 0 && mlslt_input(d, (size_t)n, esp_timer_get_time())) return;  // ta-lslt (mimuz_link_lslt.h)
+#endif
   uint32_t t = now_us();
   if (!enm_valid(d, n)) return;
   enm_pkt_t p;
@@ -1688,6 +1692,9 @@ static void MLINK_HOT txTaskOld(void *) {
 
 // Send complete (MAC-layer ACK received, or not delivered after retries)
 static void MLINK_HOT onSent(const esp_now_send_info_t *info, esp_now_send_status_t st) {
+#if defined(MIMUZ_LINK_LSLT) && !defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  if (mlslt_sent(info)) return;  // ta-lslt (mimuz_link_lslt.h)
+#endif
   if (debugStallFlag) return;
   cbSinceRestart = true;
   if (info && info->des_addr) {
@@ -2197,6 +2204,10 @@ static void cmdExec(const Cmd &c, Print &o) {
     for (int ch = 1; ch <= 13; ch++)
       o.printf("@%s + ch=%d busy=%.1f peak=%.1f score=%.1f\n", c.id, ch, svBusy[ch] / 10.0, svPeak[ch] / 10.0, svScore[ch]);
     o.printf("@%s ok radio_channel=%u\n", c.id, wifiChannel);
+#if defined(MIMUZ_LINK_LSLT)
+  } else if (cmdIs(c, "lslt")) {  // state of ta-lslt
+    lsltPrint(c.id, o);
+#endif
   } else cmdErr(c, o, "unknown_command");
 }
 static void cmdAfter() {}

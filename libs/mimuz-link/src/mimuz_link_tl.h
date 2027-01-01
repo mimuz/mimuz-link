@@ -13,6 +13,7 @@
  - 2026/12/24 : ta-link 0.1.1 (spec 0.1.8, wire version 1); no change in this file but comments
  - 2026/12/27 : ta-link 0.1.2 (spec 0.1.10): the trial encryption (MLTL_CRYPT) removed, as SEC was removed from ta-link
  - 2026/12/30 : ta-link 0.1.5 (spec 0.1.11, Company ID EA:2D:31); MLTL_TACK_US 2000 like the default of ta-link (was 800)
+ - 2027/01/01 : Sending and receiving ta-lslt messages (MIMUZ_LINK_LSLT)
 
 */
 // Selected at build time with MIMUZ_LINK_TRANSPORT_TALINK (with arduino-cli:
@@ -92,6 +93,9 @@ static int MLTL_HOT mltl_peer_find(const uint8_t *mac) {
 }
 
 static void MLTL_HOT mltl_on_recv(const uint8_t src[6], const uint8_t *d, size_t n, const tl_rx_info_t *info, void *) {
+#if defined(MIMUZ_LINK_LSLT)
+  if (mlslt_input(d, n, (int64_t)info->t_rx_us)) return;
+#endif
   esp_now_recv_cb_t cb = mltlRecvCb;
   if (!mltlUp || !cb) return;
   wifi_pkt_rx_ctrl_t rc;
@@ -104,7 +108,19 @@ static void MLTL_HOT mltl_on_recv(const uint8_t src[6], const uint8_t *d, size_t
   cb(&ri, d, (int)n);
 }
 
+#if defined(MIMUZ_LINK_LSLT)
+// Group addressed, without acknowledgement. The tag keeps the result apart from those of mimuz-link's packets (without options it would be 0)
+#define MLTL_TAG_LSLT 0xFFFFFFFFu
+static bool mlslt_tx(const uint8_t *b, size_t n) {
+  if (!mltlUp) return false;
+  tl_send_opt_t o = {false, 0, 0, MLTL_TAG_LSLT, false};
+  return tl_send(nullptr, b, n, &o) == TL_OK;
+}
+#endif
 static void MLTL_HOT mltl_on_result(uint32_t tag, tl_result_t r, const tl_tx_info_t *, void *) {
+#if defined(MIMUZ_LINK_LSLT)
+  if (tag == MLTL_TAG_LSLT) return;  // not a packet of mimuz-link
+#endif
   mltl_slot_t &sl = mltlSlot[tag % MLTL_RING];
   if (r == TL_R_TX_FAIL && sl.sync) return;
   esp_now_send_cb_t cb = mltlSendCb;

@@ -21,6 +21,7 @@
  - 2026/12/23 : Report the radio of the firmware (radio=) and the radio the saved bridge was paired on (paired_via=);
                 explain a bridge that does not answer because it was paired on the other radio
                 (allowHostAwake, the "awake" config command, awake_max_ms in info)
+ - 2027/01/01 : Optional ta-lslt on the same radio (MIMUZ_LINK_LSLT, mimuz_link_lslt.h), config command "lslt"
 
 */
 // mimuz-link: communication layer for the client side (XIAO ESP32-C6, etc.)
@@ -421,6 +422,9 @@ static void MLINK_HOT c6TxTask(void *) {
 }
 
 static void MLINK_HOT onSent(const esp_now_send_info_t *info, esp_now_send_status_t st) {
+#if defined(MIMUZ_LINK_LSLT) && !defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  if (mlslt_sent(info)) return;  // ta-lslt (mimuz_link_lslt.h)
+#endif
   if (debugStallFlag) return;
   uint32_t t = now_us();
   portENTER_CRITICAL(&txMux);
@@ -493,6 +497,9 @@ static uint8_t hsMac[6];
 static volatile uint8_t rtReject = 0;   // reason of a REJECT received during operation
 
 static void MLINK_HOT onRecv(const esp_now_recv_info_t *info, const uint8_t *d, int n) {
+#if defined(MIMUZ_LINK_LSLT) && !defined(MIMUZ_LINK_TRANSPORT_TALINK)
+  if (n > 0 && mlslt_input(d, (size_t)n, esp_timer_get_time())) return;  // ta-lslt (mimuz_link_lslt.h)
+#endif
   uint32_t t = now_us();
   if (!enm_valid(d, n)) return;
   enm_pkt_t p;
@@ -1468,6 +1475,10 @@ static void cmdExec(const Cmd &c, Print &o) {
   } else if (cmdIs(c, "restart")) {  // restart [auto|ble]
     cmdPendingRestart = (c.argc > 1 && !strcmp(c.argv[1], "ble") ? BOOT_BLE : BOOT_AUTO) + 1;
     o.printf("@%s ok restarting\n", c.id);
+#if defined(MIMUZ_LINK_LSLT)
+  } else if (cmdIs(c, "lslt")) {  // state of ta-lslt
+    lsltPrint(c.id, o);
+#endif
   } else cmdErr(c, o, "unknown_command");
 }
 static void cmdAfter() {

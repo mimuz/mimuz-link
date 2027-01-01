@@ -28,6 +28,7 @@ libs/mimuz-link/               link layer (header-only Arduino library)
   src/mimuz_link_wire.h          packet format, types and protocol constants (plain C; shared by every platform)
   src/mimuz_link_proto.h         ESP32 radio-driver parts (ESP-NOW send lock, retries, PHY rate, stall recovery)
   src/mimuz_link_tl.h            ta-link transport (built with MIMUZ_LINK_TRANSPORT_TALINK)
+  src/mimuz_link_lslt.h          ta-lslt, a shared clock and timelines (experimental, built with MIMUZ_LINK_LSLT)
   src/mimuz_link_client.h        client side (C6)
   src/mimuz_link_bridge.h        bridge side (S3)
   src/mimuz_link_cmd.h           USB-serial config command helpers

@@ -63,6 +63,7 @@ answer within 1.5 s).
 | `get` | All settings in one line. |
 | `get <key>` | One setting: `ok <key>=<value>`. |
 | `set <key> <value>` | Changes a setting: `ok <key>=<new value>`. |
+| `lslt` | State of the shared clock (only in firmware built with `MIMUZ_LINK_LSLT`): `lslt=on joined= peers= err_us= ...`, or `lslt=off`. See [Shared clock and timelines](arduino-library.md#shared-clock-and-timelines-ta-lslt). |
 | `radio_restart [wifi\|stall]` | Diagnostic: restarts ESP-NOW (`wifi`: Wi-Fi as well; `stall`: simulates a stuck radio driver, which the device should detect and recover from by itself). The bridge also takes `driver` (reinitialize the Wi-Fi driver) and `stall hold` (a stuck driver that survives restarts; recovery escalates up to a device restart). |
 
 `info` of a client:

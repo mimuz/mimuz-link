@@ -17,6 +17,7 @@
  - 2026/12/20 : Experimental radio backend chosen at build time (MIMUZ_LINK_TRANSPORT_TALINK, mimuz_link_tl.h)
  - 2026/12/22 : Packet format and protocol constants moved to mimuz_link_wire.h (platform-free, shared with Linux)
  - 2026/12/23 : The radio of this build (MIMUZ_LINK_RADIO) and its versions in "info" (enm_print_radio)
+ - 2027/01/01 : Sending ta-lslt messages over ESP-NOW (MIMUZ_LINK_LSLT)
 
 */
 // mimuz-link: ESP32 part of the protocol definitions (shared by client and bridge)
@@ -48,6 +49,9 @@
 
 #include <esp_private/wifi_os_adapter.h>
 #include "mimuz_link_wire.h"  // packet format and protocol constants (platform-free)
+#if defined(MIMUZ_LINK_LSLT)
+#include "mimuz_link_lslt.h"  // optional: ta-lslt on the same radio (only with MIMUZ_LINK_LSLT)
+#endif
 #include "mimuz_link_tl.h"  // experimental radio backend (only with MIMUZ_LINK_TRANSPORT_TALINK)
 
 // The radio this firmware was built for (ENM_RADIO_*). It does not change at run time: a client that fell back to
@@ -217,6 +221,27 @@ static inline esp_err_t enm_apply_rate(const uint8_t *mac, uint8_t i) {
   }
   return esp_now_set_peer_rate_config(mac, &c);
 }
+
+#if defined(MIMUZ_LINK_LSLT) && !defined(MIMUZ_LINK_TRANSPORT_TALINK)
+// ---- ta-lslt messages over ESP-NOW (mimuz_link_lslt.h) ----
+// The broadcast peer is added when it is missing: restarting the radio and pairing remove it
+static bool mlslt_tx(const uint8_t *b, size_t n) {
+  static const uint8_t all[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+  if (enmRadioDown) return false;
+  if (!esp_now_is_peer_exist(all)) {
+    esp_now_peer_info_t p = {};
+    memcpy(p.peer_addr, all, 6);
+    p.ifidx = WIFI_IF_STA;
+    if (esp_now_add_peer(&p) != ESP_OK) return false;
+    enm_apply_rate(all, 1);  // 11g 6M; the default of 1M takes much longer
+  }
+  return enm_radio_send(all, b, n) == ESP_OK;
+}
+// The send-complete callback also reports these frames; they must not count as a packet of mimuz-link
+static inline bool mlslt_sent(const esp_now_send_info_t *info) {
+  return info && info->data && info->data_len >= ENM_CB_MIN + 1 && mlslt_is(info->data + ENM_CB_OFF, 4);
+}
+#endif
 
 // ---- Device-unique ID (11 characters) ----
 // The conversion is enm_uid_from_id8() in mimuz_link_wire.h; here it is fed with the chip's ID.

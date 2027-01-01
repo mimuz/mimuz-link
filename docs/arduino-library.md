@@ -25,6 +25,7 @@ switches and encoders, LEDs, sound, and what the MIDI messages mean.
   - [Config commands from the sketch](#config-commands-from-the-sketch)
   - [Diagnostics](#diagnostics)
 - [Bridge (XIAO ESP32-S3)](#bridge-xiao-esp32-s3)
+- [Shared clock and timelines (ta-lslt)](#shared-clock-and-timelines-ta-lslt)
 - [Build options](#build-options)
 - [Board settings](#board-settings)
 
@@ -299,6 +300,36 @@ void loop() {
 The bridge answers the SysEx inquiries and the config commands sent as SysEx by itself (see
 [Config commands and SysEx](config-commands.md#sysex-over-usb-midi)).
 
+## Shared clock and timelines (ta-lslt)
+
+Experimental, off by default. With `MIMUZ_LINK_LSLT` a device can also take part in
+[ta-lslt](https://github.com/tadfmac/ta-lslt-spec-draft): the devices of a group agree on a clock and on timelines, so
+that, for example, all of them start at the same moment. It works with ESP-NOW and with ta-link. MIDI is sent as before.
+
+```cpp
+mlink::begin(cfg);
+if (mlink::lsltBegin("my-show")) mlink::lsltFollow(1);   // after begin(); the same name on all devices
+// later, from any task:
+mlink::lsltStart(1, 200000);                             // timeline 1 starts in 200 ms on all devices that follow it
+double us;
+if (mlink::lsltPosition(1, us)) { /* position of timeline 1 now */ }
+```
+
+| Function | Effect |
+|---|---|
+| `lsltBegin(group)` | Start. `false`: the client is on BLE-MIDI, the name is not 1 to 16 octets, or it runs already |
+| `lsltFollow(n)`, `lsltUnfollow(n)` | Take part in timeline `n` (1 or more) |
+| `lsltStart(n, delayUs)`, `lsltStop(n, delayUs)`, `lsltChange(...)` | Change a timeline on all devices. `false`: not joined yet or not followed |
+| `lsltPosition(n, pos, localUs)`, `lsltState(n, state)` | Read it. `localUs` is a time of `esp_timer_get_time()` (default: now). `false`: not known |
+| `lsltJoined()`, `lsltStatus(status)`, `onLsltEvent(handler)` | State of the shared clock |
+
+- Joining takes about 3 seconds. The config command `lslt` shows the state.
+- Anyone who can send on the channel and knows the group name can change the timelines; there is no authentication.
+- A client that sleeps when idle (`setIdleSleep`) does not hear the others while it sleeps.
+- It needs about 12 KB of RAM and a task with a 4 KB stack, below the priority of the MIDI tasks. Sizes such as
+  `LSLT_MAX_TIMELINES` have to be compiler flags, because the library is compiled separately.
+- mimuz-link on Linux has no ta-lslt.
+
 ## Build options
 
 Define before the include, or with arduino-cli `--build-property "compiler.cpp.extra_flags=-D<NAME>"`.
@@ -310,6 +341,7 @@ Define before the include, or with arduino-cli `--build-property "compiler.cpp.e
 | `MIMUZ_BRIDGE_NAME_PREFIX` | bridge | USB device name prefix (default `"mi:muz:bridgeESPS3"`). Applications find bridges by this name. |
 | `MIMUZ_BRIDGE_USB_PID` | bridge | USB product ID (default `0x8057`, experimental). |
 | `MIMUZ_LINK_TRANSPORT_TALINK` | both | Use ta-link instead of ESP-NOW (experimental). Needs the ta-link Arduino library (`third_party/ta-link/arduino/ta_link`, e.g. `--libraries third_party/ta-link/arduino`). Devices on different radios cannot hear each other; see [Radios](../README.md#radios-esp-now-and-ta-link). |
+| `MIMUZ_LINK_LSLT` | both | Add [ta-lslt](#shared-clock-and-timelines-ta-lslt) on the same radio (experimental). Needs the ta_lslt Arduino library (0.0.4 or later). Use it as a compiler flag. |
 
 `MIMUZ_LINK_VERSION` (in `mimuz_link_wire.h`) holds the library version, e.g. `"0.1.3"`.
 `MIMUZ_LINK_RADIO` is the radio of the build (`ENM_RADIO_ESPNOW` or `ENM_RADIO_TALINK`; `enm_radio_name()` gives `"espnow"` or `"talink"`).
